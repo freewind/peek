@@ -64,7 +64,7 @@ final class AnalyzeCacheTests: XCTestCase {
 
     func testLimits() {
         var cache = AnalyzeCache()
-        for index in 0..<(AnalyzeCache.maxListings + 5) {
+        for index in 0..<250 {
             cache.store(
                 AnalyzeCache.Listing(
                     items: [], totalBytes: 0, rootInaccessible: false,
@@ -72,11 +72,10 @@ final class AnalyzeCacheTests: XCTestCase {
                 for: URL(fileURLWithPath: "/d/\(index)"))
         }
         XCTAssertEqual(cache.listings.count, AnalyzeCache.maxListings)
-        // 丢掉的是最早扫的。
         XCTAssertNil(cache.listing(for: URL(fileURLWithPath: "/d/0")))
-        XCTAssertNotNil(cache.listing(for: URL(fileURLWithPath: "/d/\(AnalyzeCache.maxListings + 4)")))
+        XCTAssertNotNil(cache.listing(for: URL(fileURLWithPath: "/d/249")))
 
-        let huge = (0...AnalyzeCache.maxItemsPerListing).map { item("/big/\($0)", 1, directory: false) }
+        let huge = (0...5_000).map { item("/big/\($0)", 1, directory: false) }
         cache.store(
             AnalyzeCache.Listing(items: huge, totalBytes: 0, rootInaccessible: false, scannedAt: Date()),
             for: URL(fileURLWithPath: "/big"))

@@ -13,6 +13,14 @@ struct AnalyzeItem: Identifiable, Hashable, Sendable, Codable {
     var id: URL { url }
 }
 
+/// 已完成的一层目录明细。递归时保留每层结果，进入子目录不再读盘。
+struct AnalyzeDirectorySnapshot: Codable, Sendable, Equatable {
+    var items: [AnalyzeItem]
+    var totalBytes: UInt64
+    var rootInaccessible = false
+    var scannedAt = Date()
+}
+
 /// 扫描进度：已扫描的字节数和条目数，够界面显示“正在扫描”用。
 struct AnalyzeScanProgress: Sendable, Equatable {
     var scannedBytes: UInt64 = 0
@@ -20,6 +28,8 @@ struct AnalyzeScanProgress: Sendable, Equatable {
     /// 扫到一半时当前目录的直接子项：扫完的按最终大小，正在扫的按目前量到的大小，还没轮到的不在里面。
     /// 方块视图靠它边扫边长；没有就是 nil。
     var items: [AnalyzeItem]?
+    /// 自上次进度通知以来完成的各层目录，不重复传整棵树。
+    var listings: [String: AnalyzeDirectorySnapshot] = [:]
 }
 
 /// 一次目录扫描的结果。
@@ -36,6 +46,7 @@ struct AnalyzeScanResult: Sendable {
     var wasCancelled = false
     /// 取消时扫到的位置，交给下一次 `scan(resume:)` 接着扫。
     var checkpoint: AnalyzeScanCheckpoint?
+    var listings: [String: AnalyzeDirectorySnapshot] = [:]
 }
 
 /// 扫到一半停下时的位置，可以存盘，下次接着扫。
@@ -48,6 +59,8 @@ struct AnalyzeScanCheckpoint: Codable, Sendable, Equatable {
         var path: String
         var doneNames: [String]
         var doneBytes: UInt64
+        /// 旧检查点没有明细，保持 nil，不把仅有合计的层伪装成完整列表。
+        var items: [AnalyzeItem]? = nil
     }
 
     /// 第一层扫完的子项。
@@ -101,9 +114,11 @@ enum AnalyzeScanner {
         root: URL,
         resume: AnalyzeScanCheckpoint? = nil,
         progress: (@Sendable (AnalyzeScanProgress) -> Void)? = nil,
-        isCancelled: @escaping @Sendable () -> Bool = { false }
+        isCancelled: @escaping @Sendable () -> Bool = { false },
+        onListing: (@Sendable (URL, AnalyzeDirectorySnapshot) -> Void)? = nil
     ) -> AnalyzeScanResult {
-        var walker = Walker(collectLargeFiles: true, progress: progress, isCancelled: isCancelled)
+        var walker = Walker(
+            collectLargeFiles: true, progress: progress, isCancelled: isCancelled, onListing: onListing)
         var result = AnalyzeScanResult()
 
         guard let entries = walker.list(root) else {
@@ -184,6 +199,16 @@ enum AnalyzeScanner {
                 .sorted { $0.size == $1.size ? $0.name < $1.name : $0.size > $1.size }
                 .prefix(maxLargeFiles))
         result.wasCancelled = walker.cancelled
+        if !walker.cancelled {
+            walker.record(root, items: result.items, totalBytes: result.totalBytes)
+        }
+        if walker.cancelled, result.checkpoint == nil {
+            result.checkpoint = AnalyzeScanCheckpoint(
+                finished: finished, frames: walker.checkpointFrames,
+                scannedBytes: walker.scannedBytes, itemCount: walker.itemCount)
+        }
+        result.wasCancelled = walker.cancelled
+        result.listings = walker.completedListings
         return result
     }
 
@@ -195,12 +220,22 @@ enum AnalyzeScanner {
         now: Date = Date(),
         isCancelled: @escaping @Sendable () -> Bool = { false }
     ) -> [AnalyzeItem] {
+        oldDownloadsResult(in: downloads, now: now, isCancelled: isCancelled).items
+    }
+
+    static func oldDownloadsResult(
+        in downloads: URL? = nil,
+        now: Date = Date(),
+        isCancelled: @escaping @Sendable () -> Bool = { false },
+        onListing: (@Sendable (URL, AnalyzeDirectorySnapshot) -> Void)? = nil
+    ) -> AnalyzeScanResult {
         let directory = downloads
             ?? FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Downloads", isDirectory: true)
-        var walker = Walker(collectLargeFiles: false, progress: nil, isCancelled: isCancelled)
+        var walker = Walker(
+            collectLargeFiles: false, progress: nil, isCancelled: isCancelled, onListing: onListing)
 
-        guard let entries = walker.list(directory) else { return [] }
+        guard let entries = walker.list(directory) else { return AnalyzeScanResult() }
         var items: [AnalyzeItem] = []
         for (url, values) in entries {
             guard
@@ -216,11 +251,16 @@ enum AnalyzeScanner {
                     isDirectory: values.isDirectory == true && values.isSymbolicLink != true,
                     size: measurement.bytes,
                     isInaccessible: !measurement.accessible))
-            if walker.cancelled { return [] }
+            if walker.cancelled {
+                return AnalyzeScanResult(wasCancelled: true, listings: walker.completedListings)
+            }
         }
-        return items.sorted { lhs, rhs in
+        items.sort { lhs, rhs in
             lhs.size == rhs.size ? lhs.name < rhs.name : lhs.size > rhs.size
         }
+        return AnalyzeScanResult(
+            items: items, totalBytes: items.reduce(0) { $0 &+ $1.size },
+            listings: walker.completedListings)
     }
 }
 
@@ -240,6 +280,7 @@ private struct Walker {
     let collectLargeFiles: Bool
     let progress: (@Sendable (AnalyzeScanProgress) -> Void)?
     let isCancelled: @Sendable () -> Bool
+    let onListing: (@Sendable (URL, AnalyzeDirectorySnapshot) -> Void)?
 
     /// 单次扫描里出现过的 (设备号, inode)，硬链接去重用。
     private var visited: Set<Data> = []
@@ -258,12 +299,16 @@ private struct Walker {
     private(set) var scannedBytes: UInt64 = 0
     private(set) var itemCount = 0
     private var lastReport = Date.distantPast
+    private(set) var completedListings: [String: AnalyzeDirectorySnapshot] = [:]
+    private var pendingListings: [String: AnalyzeDirectorySnapshot] = [:]
 
     init(
         collectLargeFiles: Bool,
         progress: (@Sendable (AnalyzeScanProgress) -> Void)?,
-        isCancelled: @escaping @Sendable () -> Bool
+        isCancelled: @escaping @Sendable () -> Bool,
+        onListing: (@Sendable (URL, AnalyzeDirectorySnapshot) -> Void)? = nil
     ) {
+        self.onListing = onListing
         self.collectLargeFiles = collectLargeFiles
         self.progress = progress
         self.isCancelled = isCancelled
@@ -278,6 +323,9 @@ private struct Walker {
                 options: [])
         else { return nil }
 
+        // 枚举 API 可能把 /var 展开成 /private/var。沿用父目录的规范路径，
+        // 否则文件删除后 standardizedFileURL 不再解析别名，缓存键会突然改变。
+        let parent = directory.standardizedFileURL
         var entries: [(URL, URLResourceValues)] = []
         entries.reserveCapacity(urls.count)
         for url in urls {
@@ -285,7 +333,9 @@ private struct Walker {
             guard let values = try? url.resourceValues(forKeys: AnalyzeScanner.resourceKeys) else {
                 continue
             }
-            entries.append((url, values))
+            let child = parent.appendingPathComponent(
+                url.lastPathComponent, isDirectory: values.isDirectory == true && values.isSymbolicLink != true)
+            entries.append((child, values))
         }
         return entries
     }
@@ -306,14 +356,18 @@ private struct Walker {
         }
 
         if values.isDirectory == true {
-            guard let entries = list(url) else { return .inaccessible }
+            guard let entries = list(url) else {
+                record(url, items: [], totalBytes: 0, inaccessible: true)
+                return .inaccessible
+            }
             // 列目录时就被取消了：上次留下的进度别动，下次还要用。
             if cancelled { return .inaccessible }
             let previous = resume.removeValue(forKey: url.path)
             let skip = Set(previous?.doneNames ?? [])
             var total = previous?.doneBytes ?? 0
             frames.append(AnalyzeScanCheckpoint.Frame(
-                path: url.path, doneNames: previous?.doneNames ?? [], doneBytes: total))
+                path: url.path, doneNames: previous?.doneNames ?? [], doneBytes: total,
+                items: previous == nil ? [] : previous?.items))
             let index = frames.count - 1
             defer { frames.removeLast() }
             for (childURL, childValues) in entries {
@@ -323,9 +377,17 @@ private struct Walker {
                 let child = measure(childURL, values: childValues, skipPaths: skipPaths)
                 // 量到一半被取消的子项不算量完。
                 if cancelled { break }
+                if child.skipped { continue }
                 if child.accessible { total += child.bytes }
+                frames[index].items?.append(AnalyzeItem(
+                    url: childURL, name: name,
+                    isDirectory: childValues.isDirectory == true && childValues.isSymbolicLink != true,
+                    size: child.bytes, isInaccessible: !child.accessible))
                 frames[index].doneNames.append(name)
                 frames[index].doneBytes = total
+            }
+            if !cancelled, let items = frames[index].items {
+                record(url, items: items, totalBytes: total)
             }
             return Measurement(bytes: total, accessible: !cancelled)
         }
@@ -354,12 +416,29 @@ private struct Walker {
         return Measurement(bytes: bytes, accessible: !cancelled)
     }
 
+    mutating func record(_ url: URL, items: [AnalyzeItem], totalBytes: UInt64, inaccessible: Bool = false) {
+        let listing = AnalyzeDirectorySnapshot(
+            items: items.sorted { $0.size == $1.size ? $0.name < $1.name : $0.size > $1.size },
+            totalBytes: totalBytes, rootInaccessible: inaccessible)
+        let key = url.standardizedFileURL.path
+        if let onListing {
+            onListing(url, listing)
+            _ = shouldCancel()
+        } else {
+            completedListings[key] = listing
+            pendingListings[key] = listing
+        }
+    }
+
     mutating func reportProgress(force: Bool = false) {
         guard let progress else { return }
         let now = Date()
         guard force || now.timeIntervalSince(lastReport) >= 0.2 else { return }
         lastReport = now
-        progress(AnalyzeScanProgress(scannedBytes: scannedBytes, itemCount: itemCount, items: snapshot?(scannedBytes)))
+        progress(AnalyzeScanProgress(
+            scannedBytes: scannedBytes, itemCount: itemCount, items: snapshot?(scannedBytes),
+            listings: pendingListings))
+        pendingListings.removeAll(keepingCapacity: true)
     }
 
     mutating func restore(scannedBytes: UInt64, itemCount: Int) {

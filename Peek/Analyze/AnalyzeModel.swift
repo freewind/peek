@@ -53,6 +53,7 @@ final class AnalyzeModel {
     private struct Run {
         let target: Tab
         let gate: AnalyzePauseGate
+        let writerID: UUID
         /// 结果不要了（点了刷新）：连检查点也不存。
         var discard = false
     }
@@ -66,6 +67,7 @@ final class AnalyzeModel {
     /// 上次的扫描结果（含重启前的、扫到一半的），再打开时直接用，点刷新才重扫。不参与界面观察。
     @ObservationIgnored private var cache: AnalyzeCache
     @ObservationIgnored private let cacheURL: URL
+    @ObservationIgnored private let listingStore: AnalyzeListingStore
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private let probeFullDiskAccess: @Sendable () -> Bool
 
@@ -86,6 +88,7 @@ final class AnalyzeModel {
         }
     ) {
         self.cacheURL = cacheURL
+        listingStore = AnalyzeListingStore(url: cacheURL.deletingPathExtension().appendingPathExtension("v2.sqlite"))
         self.probeFullDiskAccess = probeFullDiskAccess
         cache = AnalyzeCache.load(from: cacheURL)
     }
@@ -113,6 +116,10 @@ final class AnalyzeModel {
     var selection: URL?
     /// 等待二次确认移到废纸篓的条目。
     var pendingTrash: AnalyzeItem?
+    enum RemovalMode { case trash, permanent }
+    private(set) var removalMode: RemovalMode = .trash
+    private(set) var isDeleting = false
+    @ObservationIgnored private var scanWaiters: [CheckedContinuation<Void, Never>] = []
     /// 移到废纸篓失败的提示。
     var errorMessage: String?
 
@@ -121,7 +128,8 @@ final class AnalyzeModel {
     /// 窗口开着。关着时停下的扫描不自动接着扫。
     @ObservationIgnored private var isActive = false
 
-    private var oldDownloadsTask: Task<[AnalyzeItem], Never>?
+    private var oldDownloadsTask: Task<AnalyzeScanResult, Never>?
+    private var oldDownloadsWriterID: UUID?
     private var oldDownloadsToken = 0
     /// 旧下载扫完过一次（或从缓存读到了）。
     private var oldDownloadsLoaded = false
@@ -219,6 +227,8 @@ final class AnalyzeModel {
         isActive = false
         for id in runs.keys { runs[id]?.gate.requestStop() }
         oldDownloadsTask?.cancel()
+        if let writer = oldDownloadsWriterID { listingStore.cancelWriter(writer) }
+        oldDownloadsWriterID = nil
         oldDownloadsTask = nil
         oldDownloadsToken &+= 1
         selection = nil
@@ -241,15 +251,18 @@ final class AnalyzeModel {
 
     /// 从"选择位置"打开一个位置，总是在"文件"页里看。
     func open(_ url: URL) {
+        guard !isDeleting else { return }
         if tab != .items { tab = .items }
         selection = nil
         stopRuns(in: itemsStack)
+        listingStore.protect(url)
         itemsStack = [cachedListing(for: url) ?? Listing(url: url, isScanning: true)]
         resumeIfNeeded(.items)
     }
 
     /// 刷新当前页：丢掉当前这一层的结果和检查点，从头扫（"下载"页重扫下载）。上级不动。
     func refresh() {
+        guard !isDeleting else { return }
         selection = nil
         guard tab.isBrowsable else {
             refreshOldDownloads(force: true)
@@ -259,6 +272,7 @@ final class AnalyzeModel {
         guard let last = stack.last else { return }
         if let id = last.scanID {
             runs[id]?.discard = true
+            if let writerID = runs[id]?.writerID { listingStore.cancelWriter(writerID) }
             runs[id]?.gate.requestStop()
         }
         mutateLast(target) { listing in
@@ -266,12 +280,29 @@ final class AnalyzeModel {
         }
         if last.url == AnalyzeAgentScan.rootURL {
             cache.agentsPartial = nil
+            for paths in agentPaths.values {
+                for path in paths { invalidateListings(at: path.url) }
+            }
+        } else if let agentID = AnalyzeAgentScan.agentID(from: last.url) {
+            for path in agentPaths[agentID] ?? [] { invalidateListings(at: path.url) }
+        } else {
+            invalidateListings(at: last.url)
         }
         launch(target)
     }
 
+    private func invalidateListings(at url: URL) {
+        cache.invalidateTree(at: url)
+        listingStore.invalidateTree(at: url.standardizedFileURL.path)
+    }
+
     private func cachedListing(for url: URL) -> Listing? {
-        guard let cached = cache.listing(for: url) else { return nil }
+        let key = AnalyzeCache.key(url)
+        // 比较完整明细与暂停检查点的时间，避免刷新后又读回旧层。
+        let memory = cache.listing(for: url)
+        let disk = listingStore.listing(for: key)
+        let cached = [memory, disk].compactMap { $0 }.max { $0.scannedAt < $1.scannedAt }
+        guard let cached else { return nil }
         var listing = Listing(
             url: url, items: cached.items, totalBytes: cached.totalBytes,
             rootInaccessible: cached.rootInaccessible)
@@ -285,7 +316,7 @@ final class AnalyzeModel {
     }
 
     func enter(_ item: AnalyzeItem) {
-        guard item.isDirectory, !item.isInaccessible else { return }
+        guard !isDeleting, item.isDirectory, !item.isInaccessible else { return }
         let target = browsableTab
         selection = nil
 
@@ -314,7 +345,7 @@ final class AnalyzeModel {
 
     /// 点面包屑回到第 `index` 层。
     func navigate(to index: Int) {
-        guard tab.isBrowsable, stack.indices.contains(index), index < stack.count - 1 else { return }
+        guard !isDeleting, tab.isBrowsable, stack.indices.contains(index), index < stack.count - 1 else { return }
         let target = browsableTab
         // 离开的几层停在检查点上（存进缓存），以后再进来接着扫。
         stopRuns(in: Array(stack[(index + 1)...]))
@@ -325,6 +356,7 @@ final class AnalyzeModel {
 
     /// 当前层没扫完、没在扫、用户也没暂停时，从检查点（没有就从头）接着扫。
     private func resumeIfNeeded(_ target: Tab) {
+        guard !isDeleting else { return }
         guard
             let last = (target == .agents ? agentsStack : itemsStack).last,
             last.isScanning, last.scanID == nil, !last.pausedByUser
@@ -382,7 +414,29 @@ final class AnalyzeModel {
         let id = nextScanID
         nextScanID += 1
         let gate = AnalyzePauseGate()
-        runs[id] = Run(target: target, gate: gate)
+        let writerID = UUID()
+        let store = listingStore
+        if url.isFileURL {
+            store.protect(url)
+        } else {
+            let agentID = AnalyzeAgentScan.agentID(from: url)
+            for agent in AnalyzeClassifier.agents where agentID == nil || agent.id == agentID {
+                for path in agent.paths { store.protect(Self.homeURL.appendingPathComponent(path)) }
+            }
+        }
+        runs[id] = Run(target: target, gate: gate, writerID: writerID)
+        let listingHandler: @Sendable (URL, AnalyzeDirectorySnapshot) -> Void = { [weak self] directory, snapshot in
+            let listing = AnalyzeCache.Listing(
+                items: snapshot.items, totalBytes: snapshot.totalBytes,
+                rootInaccessible: snapshot.rootInaccessible, scannedAt: snapshot.scannedAt)
+            if !store.store(listing, path: directory.standardizedFileURL.path, writer: writerID) {
+                gate.requestStop()
+                Task { @MainActor in
+                    self?.errorMessage = L10n.text("The analysis cache is full or unavailable. Scanning was paused to preserve directory details.")
+                    self?.mutateLast(target) { $0.pausedByUser = true }
+                }
+            }
+        }
         mutateLast(target) { listing in
             listing.scanID = id
             listing.isScanning = true
@@ -402,7 +456,8 @@ final class AnalyzeModel {
             if case .agents(let checkpoint)? = listing.checkpoint { resume = checkpoint }
             work = Task.detached(priority: .userInitiated) {
                 .agents(AnalyzeAgentScan.scan(
-                    home: home, resume: resume, progress: progressHandler, isCancelled: shouldStop))
+                    home: home, resume: resume, progress: progressHandler,
+                    isCancelled: shouldStop, onListing: listingHandler))
             }
         } else if let agentID = AnalyzeAgentScan.agentID(from: url) {
             guard let agent = AnalyzeClassifier.agents.first(where: { $0.id == agentID }) else { return }
@@ -417,7 +472,8 @@ final class AnalyzeModel {
             work = Task.detached(priority: .userInitiated) {
                 .agent(
                     AnalyzeAgentScan.scan(
-                        home: home, agents: [agent], resume: resume, progress: stripped, isCancelled: shouldStop),
+                        home: home, agents: [agent], resume: resume, progress: stripped,
+                        isCancelled: shouldStop, onListing: listingHandler),
                     agent)
             }
         } else {
@@ -425,7 +481,8 @@ final class AnalyzeModel {
             if case .directory(let checkpoint)? = listing.checkpoint { resume = checkpoint }
             work = Task.detached(priority: .userInitiated) {
                 .directory(AnalyzeScanner.scan(
-                    root: url, resume: resume, progress: progressHandler, isCancelled: shouldStop))
+                    root: url, resume: resume, progress: progressHandler,
+                    isCancelled: shouldStop, onListing: listingHandler))
             }
         }
         // 强引用 self：窗口关了也要等扫描停稳，把检查点存下来。
@@ -449,6 +506,14 @@ final class AnalyzeModel {
     /// 一次扫描结束（扫完，或停在检查点上）。这一层可能已经不在栈里了，结果照样进缓存。
     private func finish(_ outcome: Outcome, scanID id: Int, url: URL) {
         guard let run = runs.removeValue(forKey: id) else { return }
+        defer {
+            listingStore.finishWriter(run.writerID)
+            if runs.isEmpty {
+                let waiters = scanWaiters
+                scanWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+        }
         let target = run.target
         let index = (target == .agents ? agentsStack : itemsStack).lastIndex { $0.scanID == id }
         func update(_ body: (inout Listing) -> Void) {
@@ -463,6 +528,7 @@ final class AnalyzeModel {
 
         switch outcome {
         case .directory(let result):
+            cache.store(result.listings)
             if result.wasCancelled {
                 guard let checkpoint = result.checkpoint else {
                     update { $0.scanID = nil }
@@ -474,11 +540,11 @@ final class AnalyzeModel {
                     listing.checkpoint = .directory(checkpoint)
                     shown = listing.items
                 }
-                cache.store(
-                    AnalyzeCache.Listing(
-                        items: shown, totalBytes: shown.reduce(UInt64(0)) { $0 &+ $1.size },
-                        rootInaccessible: false, scannedAt: now, checkpoint: checkpoint),
-                    for: url)
+                let partial = AnalyzeCache.Listing(
+                    items: shown, totalBytes: shown.reduce(UInt64(0)) { $0 &+ $1.size },
+                    rootInaccessible: false, scannedAt: now, checkpoint: checkpoint)
+                _ = listingStore.store(partial, path: AnalyzeCache.key(url))
+                cache.store(partial, for: url)
             } else {
                 update { listing in
                     listing.items = result.items
@@ -501,6 +567,7 @@ final class AnalyzeModel {
             }
 
         case .agents(let result):
+            cache.store(result.listings)
             if result.wasCancelled {
                 guard let checkpoint = result.checkpoint else {
                     update { $0.scanID = nil }
@@ -530,6 +597,7 @@ final class AnalyzeModel {
             }
 
         case .agent(let result, let agent):
+            cache.store(result.listings)
             if result.wasCancelled {
                 // 只重量一个 Agent 时停下的位置只记在内存里。
                 update { listing in
@@ -576,7 +644,8 @@ final class AnalyzeModel {
 
     /// 进度带着中途快照时，直接替换那一层的条目，方块边扫边长。
     private func applyProgress(_ value: AnalyzeScanProgress, scanID id: Int) {
-        guard let run = runs[id], !run.discard else { return }
+        guard !isDeleting, let run = runs[id], !run.discard else { return }
+        cache.store(value.listings)
         let target = run.target
         let stack = target == .agents ? agentsStack : itemsStack
         guard let index = stack.lastIndex(where: { $0.scanID == id }) else { return }
@@ -630,17 +699,39 @@ final class AnalyzeModel {
             return
         }
         oldDownloadsTask?.cancel()
+        if let writer = oldDownloadsWriterID { listingStore.cancelWriter(writer) }
+        let writerID = UUID()
+        oldDownloadsWriterID = writerID
         oldDownloadsToken &+= 1
         let token = oldDownloadsToken
 
+        let store = listingStore
+        let gate = AnalyzePauseGate()
+        store.protect(Self.homeURL.appendingPathComponent("Downloads", isDirectory: true))
         let task = Task.detached(priority: .utility) {
-            AnalyzeScanner.oldDownloads(isCancelled: { Task.isCancelled })
+            AnalyzeScanner.oldDownloadsResult(isCancelled: { Task.isCancelled || gate.shouldStop() }, onListing: { url, snapshot in
+                if !store.store(AnalyzeCache.Listing(
+                    items: snapshot.items, totalBytes: snapshot.totalBytes,
+                    rootInaccessible: snapshot.rootInaccessible, scannedAt: snapshot.scannedAt),
+                    path: url.standardizedFileURL.path, writer: writerID) {
+                    gate.requestStop()
+                }
+            })
         }
         oldDownloadsTask = task
 
         Task { [weak self] in
-            let items = await task.value
+            let result = await task.value
+            store.finishWriter(writerID)
             guard let self, token == self.oldDownloadsToken else { return }
+            self.oldDownloadsWriterID = nil
+            self.oldDownloadsTask = nil
+            if gate.shouldStop() {
+                self.errorMessage = L10n.text("The analysis cache is full or unavailable. Scanning was paused to preserve directory details.")
+            }
+            guard !result.wasCancelled else { return }
+            let items = result.items
+            self.cache.store(result.listings)
             let now = Date()
             self.oldDownloads = items
             self.oldDownloadsScannedAt = now
@@ -681,22 +772,65 @@ final class AnalyzeModel {
 
     /// 右键菜单"删除…"：选中它，走和底部按钮一样的二次确认，确认后移到废纸篓。
     func requestTrash(_ item: AnalyzeItem) {
-        guard !directories(of: item).isEmpty else { return }
+        requestRemoval(item, mode: .trash)
+    }
+
+    func requestDelete(_ item: AnalyzeItem) {
+        requestRemoval(item, mode: .permanent)
+    }
+
+    private func requestRemoval(_ item: AnalyzeItem, mode: RemovalMode) {
+        guard !isDeleting, !directories(of: item).isEmpty else { return }
         selection = item.url
+        removalMode = mode
         pendingTrash = item
     }
 
-    /// 二次确认后执行。只移到废纸篓，可以直接从废纸篓恢复。Agent 块会把它的目录逐个移走。
-    func confirmTrash() {
-        guard let item = pendingTrash else { return }
+    /// 先收齐后台扫描的最后结果，再删除并同步状态，避免旧快照把条目加回来。
+    func confirmRemoval(_ confirmedItem: AnalyzeItem? = nil, mode: RemovalMode? = nil) async {
+        guard !isDeleting, let item = confirmedItem ?? pendingTrash else { return }
+        let directories = directories(of: item)
+        let permanent = (mode ?? removalMode) == .permanent
         pendingTrash = nil
-        var failed = false
-        for directory in directories(of: item) {
-            do {
-                try FileManager.default.trashItem(at: directory.url, resultingItemURL: nil)
+        isDeleting = true
+        let downloadsTask = oldDownloadsTask
+        downloadsTask?.cancel()
+        if let writer = oldDownloadsWriterID { listingStore.cancelWriter(writer) }
+        oldDownloadsWriterID = nil
+        oldDownloadsToken &+= 1
+        oldDownloadsTask = nil
+        for run in runs.values { run.gate.requestStop() }
+        if !runs.isEmpty {
+            await withCheckedContinuation { scanWaiters.append($0) }
+        }
+        if let downloadsTask { _ = await downloadsTask.value }
+        var failures: [String] = []
+        for original in directories {
+            // 确认框打开时可能还在扫描；等待停稳后使用最终已量到的大小扣减。
+            let measured = listingStore.listing(for: AnalyzeCache.key(original.url))?.totalBytes
+                ?? cache.listing(for: original.url)?.totalBytes
+                ?? cache.listing(for: original.url.deletingLastPathComponent())?.items
+                    .first(where: { $0.url == original.url })?.size
+                ?? original.size
+            let directory = AnalyzeItem(
+                url: original.url, name: original.name, isDirectory: original.isDirectory,
+                size: measured, isInaccessible: original.isInaccessible)
+            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
+                do {
+                    if permanent {
+                        try FileManager.default.removeItem(at: directory.url)
+                    } else {
+                        try FileManager.default.trashItem(at: directory.url, resultingItemURL: nil)
+                    }
+                    return nil
+                } catch {
+                    return directory.url.path + ": " + error.localizedDescription
+                }
+            }.value
+            if let failure {
+                failures.append(failure)
+            } else {
                 forget(directory)
-            } catch {
-                failed = true
             }
         }
         // Agent 块的目录都移走了，块本身也去掉。
@@ -708,8 +842,17 @@ final class AnalyzeModel {
             persist()
             if selection == item.url { selection = nil }
         }
-        if failed {
-            errorMessage = L10n.text("Couldn’t move the item to the Trash.")
+        isDeleting = false
+        if !failures.isEmpty {
+            let title = permanent
+                ? L10n.text("Couldn’t permanently delete the item.")
+                : L10n.text("Couldn’t move the item to the Trash.")
+            errorMessage = title + "\n\n" + failures.joined(separator: "\n")
+        }
+        if isActive {
+            resumeIfNeeded(.items)
+            resumeIfNeeded(.agents)
+            if downloadsTask != nil { refreshOldDownloads(force: true) }
         }
     }
 
@@ -723,7 +866,9 @@ final class AnalyzeModel {
         func prune(_ items: inout [AnalyzeItem]) -> Bool {
             var touched = false
             items = items.compactMap { entry in
-                if entry.url == url {
+                if entry.url.standardizedFileURL.path == url.standardizedFileURL.path
+                    && entry.url.isFileURL == url.isFileURL
+                    || (entry.url.isFileURL && Self.isDescendant(entry.url, of: url)) {
                     touched = true
                     return nil
                 }
@@ -739,10 +884,22 @@ final class AnalyzeModel {
         for target in [Tab.items, .agents] {
             mutateStack(target) { stack in
                 for index in stack.indices {
+                    if stack[index].url == url || Self.isDescendant(stack[index].url, of: url) {
+                        stack[index].items = []
+                        stack[index].totalBytes = 0
+                        stack[index].isScanning = false
+                        stack[index].scanID = nil
+                        stack[index].checkpoint = nil
+                        stack[index].rootInaccessible = true
+                        continue
+                    }
                     // 停在检查点上的层：检查点里记的也去掉，接着扫时才不会把它算回来。
                     if case .directory(var checkpoint)? = stack[index].checkpoint {
                         checkpoint.forget(item)
                         stack[index].checkpoint = .directory(checkpoint)
+                    } else if case .agents(var checkpoint)? = stack[index].checkpoint {
+                        checkpoint.forget(item, home: home)
+                        stack[index].checkpoint = .agents(checkpoint)
                     }
                     let touched = prune(&stack[index].items)
                     if touched || Self.isDescendant(url, of: stack[index].url) {
@@ -755,7 +912,13 @@ final class AnalyzeModel {
             _ = prune(&agentPaths[key, default: []])
         }
         // 缓存里的也改掉，免得下次打开又看到已经删掉的东西。
+        listingStore.forget(item)
         cache.forget(item)
+        cache.agentsPartial?.checkpoint.forget(item, home: home)
+        if var partial = cache.agentsPartial {
+            _ = prune(&partial.items)
+            cache.agentsPartial = partial
+        }
         if var agents = cache.agents {
             _ = prune(&agents.agents)
             for key in agents.paths.keys { _ = prune(&agents.paths[key, default: []]) }

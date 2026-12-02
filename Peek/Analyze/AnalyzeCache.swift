@@ -6,11 +6,10 @@ import Foundation
 /// 各个 worktree 的开发版和正式版共用这一份，格式变了就升 `currentVersion`，旧文件自动作废。
 struct AnalyzeCache: Codable, Sendable {
     static let currentVersion = 1
-    /// 最多记多少层目录，超出时丢掉最早扫的。
+    /// JSON 仅保留导航热点；完整目录明细在按需查询的 v2 SQLite 存储中。
     static let maxListings = 200
-    /// 子项太多的目录不进缓存，免得文件太大、读写太慢。
     static let maxItemsPerListing = 5_000
-
+    static let maxResidentItems = 20_000
     struct Listing: Codable, Sendable, Equatable {
         var items: [AnalyzeItem]
         var totalBytes: UInt64
@@ -57,19 +56,37 @@ struct AnalyzeCache: Codable, Sendable {
 
     mutating func store(_ listing: Listing, for url: URL) {
         guard url.isFileURL else { return }
+        let key = Self.key(url)
         guard listing.items.count <= Self.maxItemsPerListing else {
-            listings[Self.key(url)] = nil
+            listings[key] = nil
             return
         }
-        listings[Self.key(url)] = listing
-        if listings.count > Self.maxListings {
-            let oldest = listings.sorted { $0.value.scannedAt < $1.value.scannedAt }
-                .prefix(listings.count - Self.maxListings)
-            for (key, _) in oldest { listings[key] = nil }
+        listings[key] = listing
+        while listings.count > Self.maxListings
+            || listings.values.reduce(0, { $0 + $1.items.count }) > Self.maxResidentItems {
+            guard let oldest = listings.min(by: { $0.value.scannedAt < $1.value.scannedAt })?.key else { break }
+            listings[oldest] = nil
         }
     }
 
-    /// 文件移到废纸篓后：它自己和里面的缓存作废；缓存里的上级去掉它（或把包含它的子项缩小），总量减掉。
+    mutating func store(_ snapshots: [String: AnalyzeDirectorySnapshot]) {
+        for (path, snapshot) in snapshots {
+            store(Listing(
+                items: snapshot.items, totalBytes: snapshot.totalBytes,
+                rootInaccessible: snapshot.rootInaccessible, scannedAt: snapshot.scannedAt),
+                for: URL(fileURLWithPath: path))
+        }
+    }
+
+    mutating func invalidateTree(at url: URL) {
+        let path = Self.key(url)
+        let prefix = path.hasSuffix("/") ? path : path + "/"
+        for key in Array(listings.keys) where key == path || key.hasPrefix(prefix) {
+            listings[key] = nil
+        }
+    }
+
+    /// 删除后：它自己和里面的缓存作废；缓存里的上级去掉它（或把包含它的子项缩小），总量减掉。
     mutating func forget(_ removed: AnalyzeItem) {
         let path = removed.url.standardizedFileURL.path
         let prefix = path.hasSuffix("/") ? path : path + "/"
@@ -123,7 +140,12 @@ struct AnalyzeCache: Codable, Sendable {
             let cache = try? JSONDecoder().decode(AnalyzeCache.self, from: data),
             cache.version == currentVersion
         else { return AnalyzeCache() }
-        return cache
+        var bounded = cache
+        bounded.listings = [:]
+        for (path, listing) in cache.listings {
+            bounded.store(listing, for: URL(fileURLWithPath: path))
+        }
+        return bounded
     }
 
     func save(to url: URL = defaultFileURL) {
@@ -147,7 +169,17 @@ extension AnalyzeScanCheckpoint {
                 size: entry.size > removed.size ? entry.size - removed.size : 0,
                 isInaccessible: entry.isInaccessible)
         }
+        frames.removeAll { $0.path == path || $0.path.hasPrefix(path + "/") }
         for index in frames.indices where path.hasPrefix(frames[index].path + "/") {
+            frames[index].items = frames[index].items?.compactMap { entry in
+                let entryPath = entry.url.standardizedFileURL.path
+                if entryPath == path { return nil }
+                guard path.hasPrefix(entryPath + "/") else { return entry }
+                return AnalyzeItem(
+                    url: entry.url, name: entry.name, isDirectory: entry.isDirectory,
+                    size: entry.size > removed.size ? entry.size - removed.size : 0,
+                    isInaccessible: entry.isInaccessible)
+            }
             // 它在这一层已经量完（或在某个量完的子项里）才算进了合计。
             let rest = path.dropFirst(frames[index].path.count + 1)
             let child = String(rest.split(separator: "/").first ?? "")

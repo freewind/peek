@@ -1,6 +1,119 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "The analysis cache is full or unavailable. Scanning was paused to preserve directory details.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The analysis cache is full or unavailable. Scanning was paused to preserve directory details."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分析缓存已满或不可用。扫描已暂停，以免丢失目录明细。"
+          }
+        }
+      }
+    },
+
+    "Delete Permanently…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Permanently…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接删除…"
+          }
+        }
+      }
+    },
+    "Delete Permanently": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Permanently"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接删除"
+          }
+        }
+      }
+    },
+    "Permanently delete “%@”?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently delete “%@”?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接删除“%@”？"
+          }
+        }
+      }
+    },
+    "Couldn’t permanently delete the item.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t permanently delete the item."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法直接删除该项目。"
+          }
+        }
+      }
+    },
+    "%@ · %@\n\nThis permanently deletes the item without moving it to the Trash. It cannot be restored from the Trash. Make sure you no longer need it.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · %@\n\nThis permanently deletes the item without moving it to the Trash. It cannot be restored from the Trash. Make sure you no longer need it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$@\n\n将直接删除此项目，不经过废纸篓，也无法从废纸篓恢复。请确认不再需要这些内容。"
+          }
+        }
+      }
+    },
+    "Folders to permanently delete (%@ total):\n%@\n\nThey contain %@’s settings, sign-in data and session history. This cannot be undone. They will not be moved to the Trash.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folders to permanently delete (%@ total):\n%@\n\nThey contain %@’s settings, sign-in data and session history. This cannot be undone. They will not be moved to the Trash."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以下文件夹将直接删除（共 %1$@）：\n%2$@\n\n其中包含 %3$@ 的设置、登录信息和会话记录。删除无法撤销，也不会移到废纸篓。"
+          }
+        }
+      }
+    },
     "%@ (PID %@)\nMemory: %@\nCPU: %@": {
       "localizations": {
         "en": {

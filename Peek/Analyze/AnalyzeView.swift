@@ -53,18 +53,33 @@ struct AnalyzeView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.recheckFullDiskAccess()
         }
+        .disabled(model.isDeleting)
         .alert(
-            Text("Delete “\(model.pendingTrash?.name ?? "")”?"),
+            model.removalMode == .permanent
+                ? Text("Permanently delete “\(model.pendingTrash?.name ?? "")”?")
+                : Text("Delete “\(model.pendingTrash?.name ?? "")”?"),
             isPresented: Binding(
                 get: { model.pendingTrash != nil },
                 set: { if !$0 { model.pendingTrash = nil } }
             ),
             presenting: model.pendingTrash
-        ) { _ in
-            Button("Move to Trash", role: .destructive) { model.confirmTrash() }
+        ) { item in
+            if model.removalMode == .permanent {
+                Button("Delete Permanently", role: .destructive) {
+                    Task { await model.confirmRemoval(item, mode: .permanent) }
+                }
+            } else {
+                Button("Move to Trash", role: .destructive) {
+                    Task { await model.confirmRemoval(item, mode: .trash) }
+                }
+            }
             Button("Cancel", role: .cancel) { model.pendingTrash = nil }
         } message: { item in
-            trashMessage(for: item)
+            if model.removalMode == .permanent {
+                permanentDeleteMessage(for: item)
+            } else {
+                trashMessage(for: item)
+            }
         }
         .alert(
             Text(model.errorMessage ?? ""),
@@ -424,7 +439,8 @@ struct AnalyzeView: View {
                         onEnter: { model.enter($0) },
                         onShowAll: { layout = .list },
                         onReveal: { model.reveal($0) },
-                        onDelete: { model.requestTrash($0) })
+                        onTrash: { model.requestTrash($0) },
+                        onDelete: { model.requestDelete($0) })
                     if !model.items.isEmpty {
                         Rectangle()
                             .fill(PanelPalette.divider)
@@ -538,7 +554,8 @@ struct AnalyzeView: View {
                                 AnalyzeItemMenu(
                                     item: item,
                                     onReveal: { model.reveal($0) },
-                                    onDelete: { model.requestTrash($0) })
+                                    onTrash: { model.requestTrash($0) },
+                                    onDelete: { model.requestDelete($0) })
                             }
                         }
                     }
@@ -645,6 +662,18 @@ struct AnalyzeView: View {
         return Text(
             "Folders to be moved to the Trash (\(sizeText(total)) total):\n\(list)\n\nThey contain \(item.name)’s settings, sign-in data and session history. After deleting, you’ll need to sign in again and past sessions will be gone. Make sure you no longer need them.\n\nThey can be restored until you empty the Trash."
         )
+    }
+
+    private func permanentDeleteMessage(for item: AnalyzeItem) -> Text {
+        let directories = model.directories(of: item)
+        let total = directories.reduce(UInt64(0)) { $0 &+ $1.size }
+        let paths = directories.map {
+            ($0.url.path as NSString).abbreviatingWithTildeInPath
+        }.joined(separator: "\n")
+        if item.url.isFileURL {
+            return Text("\(sizeText(total)) · \(paths)\n\nThis permanently deletes the item without moving it to the Trash. It cannot be restored from the Trash. Make sure you no longer need it.")
+        }
+        return Text("Folders to permanently delete (\(sizeText(total)) total):\n\(paths)\n\nThey contain \(item.name)’s settings, sign-in data and session history. This cannot be undone. They will not be moved to the Trash.")
     }
 
     private func open(_ item: AnalyzeItem) {

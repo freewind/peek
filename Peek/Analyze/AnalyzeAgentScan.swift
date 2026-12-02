@@ -27,6 +27,7 @@ enum AnalyzeAgentScan {
         /// 第二层：每个 Agent 的目录，键是 Agent id，按大小从大到小。
         var paths: [String: [AnalyzeItem]] = [:]
         var wasCancelled = false
+        var listings: [String: AnalyzeDirectorySnapshot] = [:]
         /// 取消时量到的位置，交给下一次 `scan(resume:)` 接着量。
         var checkpoint: Checkpoint?
     }
@@ -56,7 +57,8 @@ enum AnalyzeAgentScan {
         resume: Checkpoint? = nil,
         fileManager: FileManager = .default,
         progress: @escaping @Sendable (AnalyzeScanProgress) -> Void = { _ in },
-        isCancelled: @escaping @Sendable () -> Bool = { false }
+        isCancelled: @escaping @Sendable () -> Bool = { false },
+        onListing: (@Sendable (URL, AnalyzeDirectorySnapshot) -> Void)? = nil
     ) -> Result {
         var result = Result()
         var state = resume ?? Checkpoint()
@@ -107,9 +109,10 @@ enum AnalyzeAgentScan {
                         progress(AnalyzeScanProgress(
                             scannedBytes: base.0 &+ value.scannedBytes,
                             itemCount: base.1 + value.itemCount,
-                            items: items))
+                            items: items, listings: value.listings))
                     },
-                    isCancelled: isCancelled)
+                    isCancelled: isCancelled, onListing: onListing)
+                result.listings.merge(measured.listings) { _, new in new }
                 if measured.wasCancelled { return stop(measured.checkpoint, path: path) }
                 state.scannedBytes &+= measured.totalBytes
                 state.itemCount += measured.items.count
@@ -141,5 +144,41 @@ enum AnalyzeAgentScan {
         }
         result.agents.sort { $0.size > $1.size }
         return result
+    }
+}
+
+extension AnalyzeAgentScan.Checkpoint {
+    /// 暂停的 Agent 扫描也要同步删除，否则继续扫描会从检查点恢复旧条目。
+    mutating func forget(_ removed: AnalyzeItem, home: URL) {
+        let path = removed.url.standardizedFileURL.path
+        func prune(_ entries: inout [AnalyzeItem]) {
+            entries = entries.compactMap { entry in
+                let entryPath = entry.url.standardizedFileURL.path
+                if entry.url.isFileURL, entryPath == path { return nil }
+                let contains: Bool
+                if let id = AnalyzeAgentScan.agentID(from: entry.url) {
+                    contains = AnalyzeClassifier.agent(for: removed.url, home: home)?.id == id
+                } else {
+                    contains = path.hasPrefix(entryPath + "/")
+                }
+                guard contains else { return entry }
+                return AnalyzeItem(
+                    url: entry.url, name: entry.name, isDirectory: entry.isDirectory,
+                    size: entry.size > removed.size ? entry.size - removed.size : 0,
+                    isInaccessible: entry.isInaccessible)
+            }
+        }
+        prune(&agents)
+        for key in Array(paths.keys) { prune(&paths[key, default: []]) }
+        prune(&rows)
+        inner?.forget(removed)
+        if let currentPath {
+            let current = home.appendingPathComponent(currentPath).standardizedFileURL.path
+            if current == path || current.hasPrefix(path + "/") {
+                self.currentPath = nil
+                inner = nil
+            }
+        }
+        scannedBytes = scannedBytes > removed.size ? scannedBytes - removed.size : 0
     }
 }
