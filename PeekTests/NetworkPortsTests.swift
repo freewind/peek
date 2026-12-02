@@ -80,6 +80,7 @@ final class NetworkPortsTests: XCTestCase {
         XCTAssertEqual(NetworkPortGroups.tileColumns(forWidth: 800), 5)
     }
 
+    @MainActor
     func testPanelTopPortsPrioritizesNodeThenWebThenOther() {
         let mixed = [
             ListeningPort(port: 7895, pid: 1, processName: "mihomo", bindAddress: "127.0.0.1", category: .proxy),

@@ -62,6 +62,7 @@ final class ReleaseNotesTests: XCTestCase {
         XCTAssertEqual(ReleaseNotes.currentLanguage(locale: Locale(identifier: "en")), .en)
     }
 
+    @MainActor
     func testInlineMarkdownRendersWithoutAsterisks() {
         let rendered = ReleaseNotesList.rendered("**粗体** 和 `代码`")
         XCTAssertEqual(String(rendered.characters), "粗体 和 代码")
