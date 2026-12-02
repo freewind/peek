@@ -54,7 +54,7 @@ Debug 默认是临时签名，每次构建后"完全磁盘访问"等授权都会
 
 3. 重新运行 `xcodegen generate` 再构建
 
-日常交给人测试时直接用 `tools/dev-install.sh`：它会自动建好上面这个文件、校验签名，并把 App 装到固定位置 `~/Applications/Peek Dev.app`。授权跟着签名走，同一个 Bundle ID 只留这一份，系统设置里的开关才不会对错 App。
+日常交给人测试时直接用 `tools/dev-install.sh`：它会自动建好上面这个文件、校验签名，并把 App 装到固定位置 `~/Applications/Peek Dev.app`。本机开发已指定使用现有的 `FreewindDev Local Dev` 时，运行 `PEEK_SIGN_IDENTITY='FreewindDev Local Dev' tools/dev-install.sh`；脚本沿用指定身份，不创建或导入新证书。授权跟着签名走，同一个 Bundle ID 只留这一份，系统设置里的开关才不会对错 App。
 
 Debug 和 Release 的 Bundle ID 不同，开发版拿到的授权和正式版互不影响。
 
