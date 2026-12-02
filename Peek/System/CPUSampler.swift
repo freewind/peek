@@ -58,7 +58,7 @@ struct CPUSampler {
         guard result == KERN_SUCCESS, let cpuInfo, numCPUs > 0 else { return nil }
         defer {
             vm_deallocate(
-                mach_task_self_,
+                task_self_trap(),
                 vm_address_t(UInt(bitPattern: cpuInfo)),
                 vm_size_t(numCPUInfo) * vm_size_t(MemoryLayout<integer_t>.stride))
         }

@@ -102,7 +102,8 @@ private final class SMCConnection: @unchecked Sendable {
         defer { IOObjectRelease(service) }
 
         var conn: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS else {
+        // 通过系统函数取当前任务端口，避免读取 Swift 6 禁止的可变 C 全局。
+        guard IOServiceOpen(service, task_self_trap(), 0, &conn) == KERN_SUCCESS else {
             return nil
         }
         self.connection = conn
