@@ -58,7 +58,9 @@ enum AnalyzeAgentScan {
         fileManager: FileManager = .default,
         progress: @escaping @Sendable (AnalyzeScanProgress) -> Void = { _ in },
         isCancelled: @escaping @Sendable () -> Bool = { false },
-        onListing: (@Sendable (URL, AnalyzeDirectorySnapshot) -> Void)? = nil
+        onListing: (@Sendable (URL, AnalyzeDirectorySnapshot) -> Void)? = nil,
+        cachedListing: (@Sendable (URL) -> AnalyzeDirectorySnapshot?)? = nil,
+        isDeleted: (@Sendable (URL) -> Bool)? = nil
     ) -> Result {
         var result = Result()
         var state = resume ?? Checkpoint()
@@ -85,6 +87,32 @@ enum AnalyzeAgentScan {
                 let inner = state.currentPath == path ? state.inner : nil
                 if isCancelled() { return stop(inner, path: inner == nil ? nil : path) }
                 let url = home.appendingPathComponent(path, isDirectory: true)
+                if isDeleted?(url) == true {
+                    state.donePaths.append(path)
+                    continue
+                }
+                if let cached = cachedListing?(url) {
+                    state.scannedBytes &+= cached.totalBytes
+                    state.itemCount += cached.items.count
+                    state.donePaths.append(path)
+                    state.currentPath = nil
+                    state.inner = nil
+                    state.rows.append(AnalyzeItem(
+                        url: url,
+                        name: "~/" + path,
+                        isDirectory: true,
+                        size: cached.totalBytes,
+                        isInaccessible: cached.rootInaccessible))
+                    let current = state.rows.reduce(UInt64(0)) { $0 &+ $1.size }
+                    let items = current > 0
+                        ? result.agents + [AnalyzeItem(
+                            url: Self.url(for: agent), name: agent.name, isDirectory: true,
+                            size: current, isInaccessible: false)]
+                        : result.agents
+                    progress(AnalyzeScanProgress(
+                        scannedBytes: state.scannedBytes, itemCount: state.itemCount, items: items))
+                    continue
+                }
                 var isDirectory: ObjCBool = false
                 guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
                     state.donePaths.append(path)
@@ -111,7 +139,8 @@ enum AnalyzeAgentScan {
                             itemCount: base.1 + value.itemCount,
                             items: items, listings: value.listings))
                     },
-                    isCancelled: isCancelled, onListing: onListing)
+                    isCancelled: isCancelled, onListing: onListing,
+                    cachedListing: cachedListing, isDeleted: isDeleted)
                 result.listings.merge(measured.listings) { _, new in new }
                 if measured.wasCancelled { return stop(measured.checkpoint, path: path) }
                 state.scannedBytes &+= measured.totalBytes
@@ -119,6 +148,7 @@ enum AnalyzeAgentScan {
                 state.donePaths.append(path)
                 state.currentPath = nil
                 state.inner = nil
+                if isDeleted?(url) == true { continue }
                 state.rows.append(AnalyzeItem(
                     url: url,
                     name: "~/" + path,
@@ -126,14 +156,19 @@ enum AnalyzeAgentScan {
                     size: measured.totalBytes,
                     isInaccessible: measured.rootInaccessible))
             }
-            var rows = state.rows
+            var rows = state.rows.filter { !(isDeleted?($0.url) ?? false) }
             rows.sort { $0.size > $1.size }
             let total = rows.reduce(UInt64(0)) { $0 &+ $1.size }
             state.doneAgentIDs.append(agent.id)
             state.agentID = nil
             state.donePaths = []
             state.rows = []
-            guard total > 0 else { continue }
+            guard total > 0 else {
+                progress(AnalyzeScanProgress(
+                    scannedBytes: state.scannedBytes, itemCount: state.itemCount,
+                    items: result.agents, completedAgentPaths: [agent.id: []]))
+                continue
+            }
             result.paths[agent.id] = rows
             result.agents.append(AnalyzeItem(
                 url: Self.url(for: agent),
@@ -141,6 +176,9 @@ enum AnalyzeAgentScan {
                 isDirectory: true,
                 size: total,
                 isInaccessible: false))
+            progress(AnalyzeScanProgress(
+                scannedBytes: state.scannedBytes, itemCount: state.itemCount,
+                items: result.agents, completedAgentPaths: [agent.id: rows]))
         }
         result.agents.sort { $0.size > $1.size }
         return result
@@ -159,7 +197,7 @@ extension AnalyzeAgentScan.Checkpoint {
                 if let id = AnalyzeAgentScan.agentID(from: entry.url) {
                     contains = AnalyzeClassifier.agent(for: removed.url, home: home)?.id == id
                 } else {
-                    contains = path.hasPrefix(entryPath + "/")
+                    contains = AnalyzeListingStore.isStrictDescendant(path, of: entryPath)
                 }
                 guard contains else { return entry }
                 return AnalyzeItem(
@@ -174,7 +212,7 @@ extension AnalyzeAgentScan.Checkpoint {
         inner?.forget(removed)
         if let currentPath {
             let current = home.appendingPathComponent(currentPath).standardizedFileURL.path
-            if current == path || current.hasPrefix(path + "/") {
+            if AnalyzeListingStore.isSameOrDescendant(current, of: path) {
                 self.currentPath = nil
                 inner = nil
             }

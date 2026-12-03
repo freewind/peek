@@ -5,11 +5,20 @@ import SQLite3
 /// 所有连接操作串行化，扫描线程直接分批写入，不把全量明细复制到主线程。
 final class AnalyzeListingStore: @unchecked Sendable {
     static let defaultBudget = 512 * 1_024 * 1_024
+
+    private struct Tombstone {
+        let path: String
+        var generation: UInt64
+        var activeCount: Int
+    }
+
     private let lock = NSLock()
     private var database: OpaquePointer?
     private var protectedRoots: Set<String> = []
     private let sessionStartedAt = Date().timeIntervalSince1970
     private var cancelledWriters: Set<UUID> = []
+    private var writerGenerations: [UUID: UInt64] = [:]
+    private var tombstones: [String: Tombstone] = [:]
     private(set) var openError: String?
     private let budget: Int
     private var writesSincePrune = 0
@@ -45,11 +54,34 @@ final class AnalyzeListingStore: @unchecked Sendable {
 
     deinit { sqlite3_close(database) }
 
+    static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+
+    static func isSameOrDescendant(_ path: String, of root: String) -> Bool {
+        if root == "/" { return true }
+        return path == root || path.hasPrefix(root + "/")
+    }
+
+    static func isStrictDescendant(_ path: String, of root: String) -> Bool {
+        if root == "/" { return path != "/" }
+        return path.hasPrefix(root + "/")
+    }
+
     func flush() { lock.withLock { execute("PRAGMA wal_checkpoint(TRUNCATE)") } }
 
     func protect(_ url: URL) {
         guard url.isFileURL else { return }
         lock.withLock { _ = protectedRoots.insert(url.standardizedFileURL.path) }
+    }
+
+    func setProtectedRoots(_ urls: [URL]) {
+        let paths = Set(urls.filter(\.isFileURL).map { $0.standardizedFileURL.path })
+        lock.withLock { protectedRoots = paths }
+    }
+
+    func registerWriter(_ id: UUID, generation: UInt64) {
+        lock.withLock { writerGenerations[id] = generation }
     }
 
     func cancelWriter(_ id: UUID) {
@@ -60,20 +92,113 @@ final class AnalyzeListingStore: @unchecked Sendable {
         lock.withLock {
             execute("PRAGMA wal_checkpoint(TRUNCATE)")
             _ = cancelledWriters.remove(id)
+            _ = writerGenerations.removeValue(forKey: id)
+        }
+    }
+
+    func beginDeletion(path: String, generation: UInt64) {
+        let key = Self.canonicalPath(path)
+        lock.withLock {
+            if var existing = tombstones[key] {
+                existing.activeCount += 1
+                existing.generation = max(existing.generation, generation)
+                tombstones[key] = existing
+            } else {
+                tombstones[key] = Tombstone(path: key, generation: generation, activeCount: 1)
+            }
+            removeTree(key)
+        }
+    }
+
+    func endDeletion(path: String, generation: UInt64, succeeded: Bool) {
+        let key = Self.canonicalPath(path)
+        lock.withLock {
+            guard var entry = tombstones[key] else { return }
+            entry.activeCount = max(0, entry.activeCount - 1)
+            if !succeeded && entry.activeCount == 0 {
+                tombstones[key] = nil
+            } else {
+                tombstones[key] = entry
+            }
+        }
+    }
+
+    func pruneTombstones(oldestActiveGeneration: UInt64?) {
+        lock.withLock {
+            tombstones = tombstones.filter { _, entry in
+                if entry.activeCount > 0 { return true }
+                guard let oldestActiveGeneration else { return false }
+                return entry.generation > oldestActiveGeneration
+            }
+        }
+    }
+
+    func clearCompletedTombstones(under path: String) {
+        let key = Self.canonicalPath(path)
+        lock.withLock {
+            tombstones = tombstones.filter { _, entry in
+                if entry.activeCount > 0 { return true }
+                return !Self.isSameOrDescendant(entry.path, of: key)
+            }
+        }
+    }
+
+    func isDeleted(_ path: String, writer: UUID? = nil) -> Bool {
+        let key = Self.canonicalPath(path)
+        return lock.withLock { isDeletedLocked(key, writer: writer) }
+    }
+
+    func isActivelyDeleting(_ path: String) -> Bool {
+        let key = Self.canonicalPath(path)
+        return lock.withLock {
+            tombstones.values.contains { entry in
+                entry.activeCount > 0
+                    && (Self.isSameOrDescendant(key, of: entry.path) || Self.isSameOrDescendant(entry.path, of: key))
+            }
         }
     }
 
     func listing(for path: String) -> AnalyzeCache.Listing? {
-        lock.withLock { read(URL(fileURLWithPath: path).standardizedFileURL.path) }
+        lock.withLock { read(Self.canonicalPath(path), touchAccessed: true) }
+    }
+
+    /// 供扫描器在后台线程跳过已完成的子目录：不更新 `accessed` 避免大量写事务。
+    func completedSnapshot(for path: String, writer: UUID? = nil) -> AnalyzeDirectorySnapshot? {
+        let key = Self.canonicalPath(path)
+        return lock.withLock {
+            guard !isDeletedLocked(key, writer: writer) else { return nil }
+            guard let listing = read(key, touchAccessed: false), listing.checkpoint == nil else { return nil }
+            return AnalyzeDirectorySnapshot(
+                items: listing.items,
+                totalBytes: listing.totalBytes,
+                rootInaccessible: listing.rootInaccessible,
+                scannedAt: listing.scannedAt)
+        }
     }
 
     @discardableResult
     func store(_ listing: AnalyzeCache.Listing, path: String, writer: UUID? = nil) -> Bool {
         lock.withLock {
-            let path = URL(fileURLWithPath: path).standardizedFileURL.path
+            let path = Self.canonicalPath(path)
             if let writer, cancelledWriters.contains(writer) { return true }
+            if isDeletedLocked(path, writer: writer) { return true }
+            var sanitized = listing
+            if !tombstones.isEmpty {
+                var removedBytes: UInt64 = 0
+                sanitized.items = listing.items.filter { entry in
+                    let entryPath = entry.url.standardizedFileURL.path
+                    if isDeletedLocked(entryPath, writer: writer) {
+                        if !entry.isInaccessible { removedBytes &+= entry.size }
+                        return false
+                    }
+                    return true
+                }
+                if removedBytes > 0 {
+                    sanitized.totalBytes = sanitized.totalBytes > removedBytes ? sanitized.totalBytes - removedBytes : 0
+                }
+            }
             guard openError == nil,
-                  let encoded = try? JSONEncoder().encode(listing),
+                  let encoded = try? JSONEncoder().encode(sanitized),
                   let data = try? (encoded as NSData).compressed(using: .lzfse) else { return false }
             writesSincePrune += 1
             if writesSincePrune >= 128 {
@@ -88,7 +213,7 @@ final class AnalyzeListingStore: @unchecked Sendable {
 
     func invalidateTree(at path: String) {
         lock.withLock {
-            removeTree(URL(fileURLWithPath: path).standardizedFileURL.path)
+            removeTree(Self.canonicalPath(path))
         }
     }
 
@@ -99,21 +224,28 @@ final class AnalyzeListingStore: @unchecked Sendable {
             var parent = item.url.deletingLastPathComponent()
             while true {
                 let key = parent.standardizedFileURL.path
-                if var listing = read(key) {
+                if var listing = read(key, touchAccessed: false) {
+                    var reduced = false
                     listing.items = listing.items.compactMap { entry in
                         let entryPath = entry.url.standardizedFileURL.path
-                        if entryPath == path { return nil }
-                        guard path.hasPrefix(entryPath + "/") else { return entry }
+                        if entryPath == path {
+                            reduced = true
+                            return nil
+                        }
+                        guard Self.isStrictDescendant(path, of: entryPath) else { return entry }
+                        reduced = true
                         return AnalyzeItem(
                             url: entry.url, name: entry.name, isDirectory: entry.isDirectory,
                             size: entry.size > item.size ? entry.size - item.size : 0,
                             isInaccessible: entry.isInaccessible)
                     }
-                    listing.totalBytes = listing.totalBytes > item.size ? listing.totalBytes - item.size : 0
-                    listing.checkpoint?.forget(item)
-                    if let encoded = try? JSONEncoder().encode(listing),
-                       let data = try? (encoded as NSData).compressed(using: .lzfse) {
-                        _ = write(data as Data, path: key)
+                    let checkpointTouched = listing.checkpoint?.forget(item) ?? false
+                    if reduced || checkpointTouched {
+                        listing.totalBytes = listing.totalBytes > item.size ? listing.totalBytes - item.size : 0
+                        if let encoded = try? JSONEncoder().encode(listing),
+                           let data = try? (encoded as NSData).compressed(using: .lzfse) {
+                            _ = write(data as Data, path: key)
+                        }
                     }
                 }
                 if key == "/" { break }
@@ -123,7 +255,22 @@ final class AnalyzeListingStore: @unchecked Sendable {
         }
     }
 
-    private func read(_ path: String) -> AnalyzeCache.Listing? {
+    func restoreListing(_ listing: AnalyzeCache.Listing, at path: String) {
+        _ = store(listing, path: path)
+    }
+
+    private func isDeletedLocked(_ path: String, writer: UUID?) -> Bool {
+        guard !tombstones.isEmpty else { return false }
+        let writerGeneration = writer.flatMap { writerGenerations[$0] }
+        for entry in tombstones.values {
+            guard Self.isSameOrDescendant(path, of: entry.path) else { continue }
+            if entry.activeCount > 0 { return true }
+            if let writerGeneration, entry.generation > writerGeneration { return true }
+        }
+        return false
+    }
+
+    private func read(_ path: String, touchAccessed: Bool) -> AnalyzeCache.Listing? {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, "SELECT payload FROM listings WHERE path=?", -1, &statement, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(statement) }
@@ -132,13 +279,15 @@ final class AnalyzeListingStore: @unchecked Sendable {
         let packed = Data(bytes: pointer, count: Int(sqlite3_column_bytes(statement, 0)))
         guard let unpacked = try? (packed as NSData).decompressed(using: .lzfse),
               let listing = try? JSONDecoder().decode(AnalyzeCache.Listing.self, from: unpacked as Data) else { return nil }
-        var touch: OpaquePointer?
-        if sqlite3_prepare_v2(database, "UPDATE listings SET accessed=? WHERE path=?", -1, &touch, nil) == SQLITE_OK {
-            sqlite3_bind_double(touch, 1, Date().timeIntervalSince1970)
-            sqlite3_bind_text(touch, 2, path, -1, transient)
-            sqlite3_step(touch)
+        if touchAccessed {
+            var touch: OpaquePointer?
+            if sqlite3_prepare_v2(database, "UPDATE listings SET accessed=? WHERE path=?", -1, &touch, nil) == SQLITE_OK {
+                sqlite3_bind_double(touch, 1, Date().timeIntervalSince1970)
+                sqlite3_bind_text(touch, 2, path, -1, transient)
+                sqlite3_step(touch)
+            }
+            sqlite3_finalize(touch)
         }
-        sqlite3_finalize(touch)
         return listing
     }
 
@@ -156,12 +305,20 @@ final class AnalyzeListingStore: @unchecked Sendable {
 
     private func removeTree(_ path: String) {
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, "DELETE FROM listings WHERE path=? OR substr(path,1,?)=?", -1, &statement, nil) == SQLITE_OK else { return }
+        if path == "/" {
+            guard sqlite3_prepare_v2(database, "DELETE FROM listings", -1, &statement, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(statement) }
+            sqlite3_step(statement)
+            return
+        }
+        // '/' (0x2F) 的下一个 ASCII 字节是 '0' (0x30)，用索引区间匹配子树且避免字符计数差异。
+        let prefix = path + "/"
+        let upper = path + "0"
+        guard sqlite3_prepare_v2(database, "DELETE FROM listings WHERE path=? OR (path>=? AND path<?)", -1, &statement, nil) == SQLITE_OK else { return }
         defer { sqlite3_finalize(statement) }
-        let prefix = path == "/" ? "/" : path + "/"
         sqlite3_bind_text(statement, 1, path, -1, transient)
-        sqlite3_bind_int(statement, 2, Int32(prefix.count))
-        sqlite3_bind_text(statement, 3, prefix, -1, transient)
+        sqlite3_bind_text(statement, 2, prefix, -1, transient)
+        sqlite3_bind_text(statement, 3, upper, -1, transient)
         sqlite3_step(statement)
     }
 
@@ -180,7 +337,7 @@ final class AnalyzeListingStore: @unchecked Sendable {
             guard let pointer = sqlite3_column_text(statement, 0) else { continue }
             let path = String(cString: pointer)
             let usedThisSession = sqlite3_column_double(statement, 2) >= sessionStartedAt
-            if usedThisSession && protectedRoots.contains(where: { path == $0 || path.hasPrefix($0 == "/" ? "/" : $0 + "/") }) { continue }
+            if usedThisSession && protectedRoots.contains(where: { Self.isSameOrDescendant(path, of: $0) }) { continue }
             expired.append(path)
             total -= Int(sqlite3_column_int64(statement, 1))
         }

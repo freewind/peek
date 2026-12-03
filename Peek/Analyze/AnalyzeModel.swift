@@ -54,7 +54,18 @@ final class AnalyzeModel {
         let target: Tab
         let gate: AnalyzePauseGate
         let writerID: UUID
+        let generation: UInt64
         /// 结果不要了（点了刷新）：连检查点也不存。
+        var discard = false
+    }
+
+    /// 针对单个目录或 Agent 块的原地重新扫描。
+    private struct RescanRun {
+        let key: String
+        let url: URL
+        let gate: AnalyzePauseGate
+        let writerID: UUID
+        let generation: UInt64
         var discard = false
     }
 
@@ -118,18 +129,19 @@ final class AnalyzeModel {
     var pendingTrash: AnalyzeItem?
     enum RemovalMode { case trash, permanent }
     private(set) var removalMode: RemovalMode = .trash
-    private(set) var isDeleting = false
-    @ObservationIgnored private var scanWaiters: [CheckedContinuation<Void, Never>] = []
-    /// 移到废纸篓失败的提示。
+    /// 移到废纸篓或直接删除失败的提示。
     var errorMessage: String?
 
     @ObservationIgnored private var runs: [Int: Run] = [:]
+    private var activeRescans: [String: RescanRun] = [:]
     @ObservationIgnored private var nextScanID = 1
+    @ObservationIgnored private var nextGeneration: UInt64 = 1
     /// 窗口开着。关着时停下的扫描不自动接着扫。
     @ObservationIgnored private var isActive = false
 
     private var oldDownloadsTask: Task<AnalyzeScanResult, Never>?
     private var oldDownloadsWriterID: UUID?
+    private var oldDownloadsGeneration: UInt64 = 0
     private var oldDownloadsToken = 0
     /// 旧下载扫完过一次（或从缓存读到了）。
     private var oldDownloadsLoaded = false
@@ -140,6 +152,7 @@ final class AnalyzeModel {
     var currentURL: URL? { stack.last?.url }
     var canGoBack: Bool { tab.isBrowsable && stack.count > 1 }
     var isScanning: Bool { stack.last?.isScanning ?? false }
+    var isRescanning: Bool { !activeRescans.isEmpty }
     /// 当前这一层被用户暂停了。
     var isPaused: Bool { isScanning && stack.last?.pausedByUser == true }
     var items: [AnalyzeItem] { stack.last?.items ?? [] }
@@ -153,6 +166,15 @@ final class AnalyzeModel {
     /// 当前页能刷新。
     var canRefresh: Bool {
         tab.isBrowsable ? !stack.isEmpty : (oldDownloadsLoaded && oldDownloadsTask == nil)
+    }
+
+    func canEnterAgent(_ item: AnalyzeItem) -> Bool {
+        guard let agentID = AnalyzeAgentScan.agentID(from: item.url) else { return true }
+        return agentsStack.first?.isScanning == false || agentPaths[agentID] != nil
+    }
+
+    func isRescanning(_ item: AnalyzeItem) -> Bool {
+        activeRescans[rescanKey(for: item.url)] != nil
     }
 
     var visibleItems: [AnalyzeItem] {
@@ -226,6 +248,7 @@ final class AnalyzeModel {
     func stop() {
         isActive = false
         for id in runs.keys { runs[id]?.gate.requestStop() }
+        for key in activeRescans.keys { activeRescans[key]?.gate.requestStop() }
         oldDownloadsTask?.cancel()
         if let writer = oldDownloadsWriterID { listingStore.cancelWriter(writer) }
         oldDownloadsWriterID = nil
@@ -233,6 +256,8 @@ final class AnalyzeModel {
         oldDownloadsToken &+= 1
         selection = nil
         pendingTrash = nil
+        persist(immediate: true)
+        listingStore.flush()
     }
 
     /// 暂停或继续当前这一层。暂停就是停在检查点上（存进缓存），继续从检查点接着扫。
@@ -251,18 +276,16 @@ final class AnalyzeModel {
 
     /// 从"选择位置"打开一个位置，总是在"文件"页里看。
     func open(_ url: URL) {
-        guard !isDeleting else { return }
         if tab != .items { tab = .items }
         selection = nil
         stopRuns(in: itemsStack)
-        listingStore.protect(url)
         itemsStack = [cachedListing(for: url) ?? Listing(url: url, isScanning: true)]
+        updateProtectedRoots()
         resumeIfNeeded(.items)
     }
 
-    /// 刷新当前页：丢掉当前这一层的结果和检查点，从头扫（"下载"页重扫下载）。上级不动。
+    /// 刷新当前页：丢掉当前这一层的结果和检查点，从头扫（"下载"页重扫下载）。上级同步刷新变化。
     func refresh() {
-        guard !isDeleting else { return }
         selection = nil
         guard tab.isBrowsable else {
             refreshOldDownloads(force: true)
@@ -283,8 +306,19 @@ final class AnalyzeModel {
             for paths in agentPaths.values {
                 for path in paths { invalidateListings(at: path.url) }
             }
+            agentPaths = [:]
+            for agent in AnalyzeClassifier.agents {
+                for path in agent.paths {
+                    invalidateListings(at: Self.homeURL.appendingPathComponent(path, isDirectory: true))
+                }
+            }
         } else if let agentID = AnalyzeAgentScan.agentID(from: last.url) {
             for path in agentPaths[agentID] ?? [] { invalidateListings(at: path.url) }
+            if let agent = AnalyzeClassifier.agents.first(where: { $0.id == agentID }) {
+                for path in agent.paths {
+                    invalidateListings(at: Self.homeURL.appendingPathComponent(path, isDirectory: true))
+                }
+            }
         } else {
             invalidateListings(at: last.url)
         }
@@ -294,6 +328,7 @@ final class AnalyzeModel {
     private func invalidateListings(at url: URL) {
         cache.invalidateTree(at: url)
         listingStore.invalidateTree(at: url.standardizedFileURL.path)
+        listingStore.clearCompletedTombstones(under: url.standardizedFileURL.path)
     }
 
     private func cachedListing(for url: URL) -> Listing? {
@@ -316,26 +351,32 @@ final class AnalyzeModel {
     }
 
     func enter(_ item: AnalyzeItem) {
-        guard !isDeleting, item.isDirectory, !item.isInaccessible else { return }
+        guard item.isDirectory, !item.isInaccessible else { return }
         let target = browsableTab
         selection = nil
 
-        // Agent 页第一层点进某个 Agent：它的目录已经量好，直接列出来，不用再扫。
+        // Agent 页第一层点进某个 Agent：该 Agent 目录量完即可进入，不必等全部 Agent 结束。
         if let agentID = AnalyzeAgentScan.agentID(from: item.url) {
-            // 还在量的时候各目录的数还没出来，先不让进。
-            guard target == .agents, agentsStack.first?.isScanning == false else { return }
+            guard target == .agents, canEnterAgent(item) else { return }
+            if let first = agentsStack.first, first.isScanning { stopRuns(in: [first]) }
             let paths = agentPaths[agentID] ?? []
             agentsStack.append(Listing(
                 url: item.url,
                 items: paths,
                 totalBytes: paths.reduce(UInt64(0)) { $0 &+ $1.size },
-                scannedAt: agentsStack.first?.scannedAt))
+                scannedAt: agentsStack.first?.scannedAt ?? Date()))
             return
         }
 
-        // 正在扫的这一层停在检查点上，回来时接着扫。
+        if let rescan = activeRescans.removeValue(forKey: rescanKey(for: item.url)) {
+            rescan.gate.requestStop()
+            listingStore.cancelWriter(rescan.writerID)
+        }
+
+        // 正在扫的这一层停在检查点上，回来时接着扫；内部已扫完的子目录仍会被新扫描跳过复用。
         if let last = (target == .agents ? agentsStack : itemsStack).last { stopRuns(in: [last]) }
         mutateStack(target) { $0.append(cachedListing(for: item.url) ?? Listing(url: item.url, isScanning: true)) }
+        updateProtectedRoots()
         resumeIfNeeded(target)
     }
 
@@ -345,18 +386,18 @@ final class AnalyzeModel {
 
     /// 点面包屑回到第 `index` 层。
     func navigate(to index: Int) {
-        guard !isDeleting, tab.isBrowsable, stack.indices.contains(index), index < stack.count - 1 else { return }
+        guard tab.isBrowsable, stack.indices.contains(index), index < stack.count - 1 else { return }
         let target = browsableTab
         // 离开的几层停在检查点上（存进缓存），以后再进来接着扫。
         stopRuns(in: Array(stack[(index + 1)...]))
         mutateStack(target) { $0.removeSubrange((index + 1)...) }
         selection = nil
+        updateProtectedRoots()
         resumeIfNeeded(target)
     }
 
     /// 当前层没扫完、没在扫、用户也没暂停时，从检查点（没有就从头）接着扫。
     private func resumeIfNeeded(_ target: Tab) {
-        guard !isDeleting else { return }
         guard
             let last = (target == .agents ? agentsStack : itemsStack).last,
             last.isScanning, last.scanID == nil, !last.pausedByUser
@@ -415,16 +456,12 @@ final class AnalyzeModel {
         nextScanID += 1
         let gate = AnalyzePauseGate()
         let writerID = UUID()
+        let generation = nextGeneration
+        nextGeneration += 1
         let store = listingStore
-        if url.isFileURL {
-            store.protect(url)
-        } else {
-            let agentID = AnalyzeAgentScan.agentID(from: url)
-            for agent in AnalyzeClassifier.agents where agentID == nil || agent.id == agentID {
-                for path in agent.paths { store.protect(Self.homeURL.appendingPathComponent(path)) }
-            }
-        }
-        runs[id] = Run(target: target, gate: gate, writerID: writerID)
+        store.registerWriter(writerID, generation: generation)
+        runs[id] = Run(target: target, gate: gate, writerID: writerID, generation: generation)
+        updateProtectedRoots()
         let listingHandler: @Sendable (URL, AnalyzeDirectorySnapshot) -> Void = { [weak self] directory, snapshot in
             let listing = AnalyzeCache.Listing(
                 items: snapshot.items, totalBytes: snapshot.totalBytes,
@@ -436,6 +473,12 @@ final class AnalyzeModel {
                     self?.mutateLast(target) { $0.pausedByUser = true }
                 }
             }
+        }
+        let cachedSubtree: @Sendable (URL) -> AnalyzeDirectorySnapshot? = { directory in
+            store.completedSnapshot(for: directory.standardizedFileURL.path, writer: writerID)
+        }
+        let deletedCheck: @Sendable (URL) -> Bool = { directory in
+            store.isDeleted(directory.standardizedFileURL.path, writer: writerID)
         }
         mutateLast(target) { listing in
             listing.scanID = id
@@ -457,7 +500,8 @@ final class AnalyzeModel {
             work = Task.detached(priority: .userInitiated) {
                 .agents(AnalyzeAgentScan.scan(
                     home: home, resume: resume, progress: progressHandler,
-                    isCancelled: shouldStop, onListing: listingHandler))
+                    isCancelled: shouldStop, onListing: listingHandler,
+                    cachedListing: cachedSubtree, isDeleted: deletedCheck))
             }
         } else if let agentID = AnalyzeAgentScan.agentID(from: url) {
             guard let agent = AnalyzeClassifier.agents.first(where: { $0.id == agentID }) else { return }
@@ -473,7 +517,8 @@ final class AnalyzeModel {
                 .agent(
                     AnalyzeAgentScan.scan(
                         home: home, agents: [agent], resume: resume, progress: stripped,
-                        isCancelled: shouldStop, onListing: listingHandler),
+                        isCancelled: shouldStop, onListing: listingHandler,
+                        cachedListing: cachedSubtree, isDeleted: deletedCheck),
                     agent)
             }
         } else {
@@ -482,7 +527,8 @@ final class AnalyzeModel {
             work = Task.detached(priority: .userInitiated) {
                 .directory(AnalyzeScanner.scan(
                     root: url, resume: resume, progress: progressHandler,
-                    isCancelled: shouldStop, onListing: listingHandler))
+                    isCancelled: shouldStop, onListing: listingHandler,
+                    cachedListing: cachedSubtree, isDeleted: deletedCheck))
             }
         }
         // 强引用 self：窗口关了也要等扫描停稳，把检查点存下来。
@@ -508,11 +554,8 @@ final class AnalyzeModel {
         guard let run = runs.removeValue(forKey: id) else { return }
         defer {
             listingStore.finishWriter(run.writerID)
-            if runs.isEmpty {
-                let waiters = scanWaiters
-                scanWaiters.removeAll()
-                for waiter in waiters { waiter.resume() }
-            }
+            pruneCompletedTombstones()
+            updateProtectedRoots()
         }
         let target = run.target
         let index = (target == .agents ? agentsStack : itemsStack).lastIndex { $0.scanID == id }
@@ -530,39 +573,56 @@ final class AnalyzeModel {
         case .directory(let result):
             cache.store(result.listings)
             if result.wasCancelled {
-                guard let checkpoint = result.checkpoint else {
+                guard var checkpoint = result.checkpoint else {
                     update { $0.scanID = nil }
                     return
                 }
-                var shown = checkpoint.finished
+                var shown = checkpoint.finished.filter {
+                    !listingStore.isDeleted($0.url.standardizedFileURL.path, writer: run.writerID)
+                }
                 update { listing in
                     listing.scanID = nil
                     listing.checkpoint = .directory(checkpoint)
-                    shown = listing.items
+                    shown = listing.items.filter {
+                        !listingStore.isDeleted($0.url.standardizedFileURL.path, writer: run.writerID)
+                    }
+                    listing.items = shown
+                    listing.totalBytes = shown.filter { !$0.isInaccessible }.reduce(0) { $0 &+ $1.size }
                 }
                 let partial = AnalyzeCache.Listing(
-                    items: shown, totalBytes: shown.reduce(UInt64(0)) { $0 &+ $1.size },
+                    items: shown, totalBytes: shown.filter { !$0.isInaccessible }.reduce(UInt64(0)) { $0 &+ $1.size },
                     rootInaccessible: false, scannedAt: now, checkpoint: checkpoint)
-                _ = listingStore.store(partial, path: AnalyzeCache.key(url))
-                cache.store(partial, for: url)
+                _ = listingStore.store(partial, path: AnalyzeCache.key(url), writer: run.writerID)
+                if !listingStore.isDeleted(AnalyzeCache.key(url), writer: run.writerID) {
+                    cache.store(partial, for: url)
+                }
             } else {
+                let filteredItems = result.items.filter {
+                    !listingStore.isDeleted($0.url.standardizedFileURL.path, writer: run.writerID)
+                }
+                let filteredTotal = filteredItems.filter { !$0.isInaccessible }.reduce(UInt64(0)) { $0 &+ $1.size }
                 update { listing in
-                    listing.items = result.items
-                    listing.totalBytes = result.totalBytes
+                    listing.items = filteredItems
+                    listing.totalBytes = filteredTotal
                     listing.rootInaccessible = result.rootInaccessible
                     listing.isScanning = false
                     listing.scannedAt = now
                     listing.scanID = nil
                     listing.checkpoint = nil
                 }
-                cache.store(
-                    AnalyzeCache.Listing(
-                        items: result.items, totalBytes: result.totalBytes,
-                        rootInaccessible: result.rootInaccessible, scannedAt: now),
-                    for: url)
+                if !listingStore.isDeleted(AnalyzeCache.key(url), writer: run.writerID) {
+                    cache.store(
+                        AnalyzeCache.Listing(
+                            items: filteredItems, totalBytes: filteredTotal,
+                            rootInaccessible: result.rootInaccessible, scannedAt: now),
+                        for: url)
+                }
+                if url.isFileURL, !result.rootInaccessible {
+                    syncAncestors(for: url, newSize: filteredTotal, persistToCache: true)
+                }
                 if index == (target == .agents ? agentsStack : itemsStack).indices.last {
                     progressByTab[target] = AnalyzeScanProgress(
-                        scannedBytes: result.totalBytes, itemCount: result.items.count)
+                        scannedBytes: filteredTotal, itemCount: filteredItems.count)
                 }
             }
 
@@ -573,6 +633,12 @@ final class AnalyzeModel {
                     update { $0.scanID = nil }
                     return
                 }
+                for (agentID, paths) in checkpoint.paths {
+                    let filtered = paths.filter {
+                        !listingStore.isDeleted($0.url.standardizedFileURL.path, writer: run.writerID)
+                    }
+                    if !filtered.isEmpty { agentPaths[agentID] = filtered }
+                }
                 var shown = checkpoint.agents
                 update { listing in
                     listing.scanID = nil
@@ -581,19 +647,25 @@ final class AnalyzeModel {
                 }
                 cache.agentsPartial = AnalyzeCache.AgentsPartial(items: shown, checkpoint: checkpoint)
             } else {
-                agentPaths = result.paths
+                agentPaths = result.paths.mapValues { paths in
+                    paths.filter { !listingStore.isDeleted($0.url.standardizedFileURL.path, writer: run.writerID) }
+                }.filter { !$0.value.isEmpty }
+                let filteredAgents = result.agents.filter { item in
+                    guard let id = AnalyzeAgentScan.agentID(from: item.url) else { return true }
+                    return agentPaths[id] != nil
+                }
                 update { listing in
-                    listing.items = result.agents
-                    listing.totalBytes = result.agents.reduce(UInt64(0)) { $0 &+ $1.size }
+                    listing.items = filteredAgents
+                    listing.totalBytes = filteredAgents.reduce(UInt64(0)) { $0 &+ $1.size }
                     listing.isScanning = false
                     listing.scannedAt = now
                     listing.scanID = nil
                     listing.checkpoint = nil
                 }
-                cache.agents = AnalyzeCache.Agents(agents: result.agents, paths: result.paths, scannedAt: now)
+                cache.agents = AnalyzeCache.Agents(agents: filteredAgents, paths: agentPaths, scannedAt: now)
                 cache.agentsPartial = nil
                 progressByTab[.agents] = AnalyzeScanProgress(
-                    scannedBytes: result.agents.reduce(UInt64(0)) { $0 &+ $1.size }, itemCount: result.agents.count)
+                    scannedBytes: filteredAgents.reduce(UInt64(0)) { $0 &+ $1.size }, itemCount: filteredAgents.count)
             }
 
         case .agent(let result, let agent):
@@ -608,7 +680,8 @@ final class AnalyzeModel {
                 applyAgentRefresh(result, agent: agent, update: update)
             }
         }
-        persist()
+        persist(immediate: !isActive)
+        if !isActive { listingStore.flush() }
         // 离开后又回到这一层、点了继续但还没停稳的：现在接着扫。
         if isActive, let index, index == (target == .agents ? agentsStack : itemsStack).indices.last {
             resumeIfNeeded(target)
@@ -644,14 +717,25 @@ final class AnalyzeModel {
 
     /// 进度带着中途快照时，直接替换那一层的条目，方块边扫边长。
     private func applyProgress(_ value: AnalyzeScanProgress, scanID id: Int) {
-        guard !isDeleting, let run = runs[id], !run.discard else { return }
+        guard let run = runs[id], !run.discard else { return }
         cache.store(value.listings)
+        for (agentID, paths) in value.completedAgentPaths {
+            let filtered = paths.filter {
+                !listingStore.isDeleted($0.url.standardizedFileURL.path, writer: run.writerID)
+            }
+            if !filtered.isEmpty {
+                agentPaths[agentID] = filtered
+            }
+        }
         let target = run.target
         let stack = target == .agents ? agentsStack : itemsStack
         guard let index = stack.lastIndex(where: { $0.scanID == id }) else { return }
         if index == stack.count - 1 { progressByTab[target] = value }
         guard let partial = value.items else { return }
-        let sorted = partial.sorted { lhs, rhs in
+        let filtered = partial.filter {
+            !$0.url.isFileURL || !listingStore.isDeleted($0.url.standardizedFileURL.path, writer: run.writerID)
+        }
+        let sorted = filtered.sorted { lhs, rhs in
             lhs.size == rhs.size ? lhs.name < rhs.name : lhs.size > rhs.size
         }
         mutateStack(target) { stack in
@@ -667,6 +751,36 @@ final class AnalyzeModel {
         }
     }
 
+    private func updateProtectedRoots() {
+        var roots: [URL] = []
+        if let root = itemsStack.first?.url, root.isFileURL { roots.append(root) }
+        if oldDownloadsTask != nil {
+            roots.append(Self.homeURL.appendingPathComponent("Downloads", isDirectory: true))
+        }
+        if !agentsStack.isEmpty {
+            for agent in AnalyzeClassifier.agents {
+                for path in agent.paths {
+                    roots.append(Self.homeURL.appendingPathComponent(path, isDirectory: true))
+                }
+            }
+        }
+        for rescan in activeRescans.values where rescan.url.isFileURL {
+            roots.append(rescan.url)
+        }
+        listingStore.setProtectedRoots(roots)
+    }
+
+    private func pruneCompletedTombstones() {
+        var oldest = runs.values.map(\.generation).min()
+        if let rescanOldest = activeRescans.values.map(\.generation).min() {
+            oldest = min(oldest ?? rescanOldest, rescanOldest)
+        }
+        if oldDownloadsTask != nil {
+            oldest = min(oldest ?? oldDownloadsGeneration, oldDownloadsGeneration)
+        }
+        listingStore.pruneTombstones(oldestActiveGeneration: oldest)
+    }
+
     private func mutateStack(_ target: Tab, _ body: (inout [Listing]) -> Void) {
         if target == .agents { body(&agentsStack) } else { body(&itemsStack) }
     }
@@ -678,11 +792,16 @@ final class AnalyzeModel {
         }
     }
 
-    /// 缓存写盘放后台，连着几次改动只写最后一次。
-    private func persist() {
+    /// 缓存写盘放后台，连着几次改动只写最后一次；关闭窗口或删除后立即落盘。
+    private func persist(immediate: Bool = false) {
         saveTask?.cancel()
         let snapshot = cache
         let url = cacheURL
+        if immediate {
+            saveTask = nil
+            snapshot.save(to: url)
+            return
+        }
         saveTask = Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
@@ -701,44 +820,64 @@ final class AnalyzeModel {
         oldDownloadsTask?.cancel()
         if let writer = oldDownloadsWriterID { listingStore.cancelWriter(writer) }
         let writerID = UUID()
+        let generation = nextGeneration
+        nextGeneration += 1
         oldDownloadsWriterID = writerID
+        oldDownloadsGeneration = generation
         oldDownloadsToken &+= 1
         let token = oldDownloadsToken
 
         let store = listingStore
+        store.registerWriter(writerID, generation: generation)
         let gate = AnalyzePauseGate()
-        store.protect(Self.homeURL.appendingPathComponent("Downloads", isDirectory: true))
+        let cachedSubtree: @Sendable (URL) -> AnalyzeDirectorySnapshot? = { directory in
+            store.completedSnapshot(for: directory.standardizedFileURL.path, writer: writerID)
+        }
+        let deletedCheck: @Sendable (URL) -> Bool = { directory in
+            store.isDeleted(directory.standardizedFileURL.path, writer: writerID)
+        }
         let task = Task.detached(priority: .utility) {
-            AnalyzeScanner.oldDownloadsResult(isCancelled: { Task.isCancelled || gate.shouldStop() }, onListing: { url, snapshot in
-                if !store.store(AnalyzeCache.Listing(
-                    items: snapshot.items, totalBytes: snapshot.totalBytes,
-                    rootInaccessible: snapshot.rootInaccessible, scannedAt: snapshot.scannedAt),
-                    path: url.standardizedFileURL.path, writer: writerID) {
-                    gate.requestStop()
-                }
-            })
+            AnalyzeScanner.oldDownloadsResult(
+                isCancelled: { Task.isCancelled || gate.shouldStop() },
+                onListing: { url, snapshot in
+                    if !store.store(AnalyzeCache.Listing(
+                        items: snapshot.items, totalBytes: snapshot.totalBytes,
+                        rootInaccessible: snapshot.rootInaccessible, scannedAt: snapshot.scannedAt),
+                        path: url.standardizedFileURL.path, writer: writerID) {
+                        gate.requestStop()
+                    }
+                },
+                cachedListing: cachedSubtree,
+                isDeleted: deletedCheck)
         }
         oldDownloadsTask = task
+        updateProtectedRoots()
 
         Task { [weak self] in
             let result = await task.value
             store.finishWriter(writerID)
-            guard let self, token == self.oldDownloadsToken else { return }
+            guard let self else { return }
+            defer {
+                self.pruneCompletedTombstones()
+                self.updateProtectedRoots()
+            }
+            guard token == self.oldDownloadsToken else { return }
             self.oldDownloadsWriterID = nil
             self.oldDownloadsTask = nil
             if gate.shouldStop() {
                 self.errorMessage = L10n.text("The analysis cache is full or unavailable. Scanning was paused to preserve directory details.")
             }
             guard !result.wasCancelled else { return }
-            let items = result.items
+            let items = result.items.filter {
+                !store.isDeleted($0.url.standardizedFileURL.path, writer: writerID)
+            }
             self.cache.store(result.listings)
             let now = Date()
             self.oldDownloads = items
             self.oldDownloadsScannedAt = now
             self.oldDownloadsLoaded = true
-            self.oldDownloadsTask = nil
             self.cache.downloads = AnalyzeCache.Downloads(items: items, scannedAt: now)
-            self.persist()
+            self.persist(immediate: !self.isActive)
         }
     }
 
@@ -770,6 +909,283 @@ final class AnalyzeModel {
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
+    /// 右键菜单"重新扫描"：只重扫选中的这一个目录（或 Agent 块），不重扫整页。
+    func rescan(_ item: AnalyzeItem) {
+        if let agentID = AnalyzeAgentScan.agentID(from: item.url) {
+            guard canEnterAgent(item),
+                  let agent = AnalyzeClassifier.agents.first(where: { $0.id == agentID })
+            else { return }
+            rescanAgent(agent, item: item)
+            return
+        }
+        guard item.isDirectory, item.url.isFileURL, !item.isInaccessible else { return }
+        rescanDirectory(item.url)
+    }
+
+    private func rescanKey(for url: URL) -> String {
+        url.isFileURL ? url.standardizedFileURL.path : url.absoluteString
+    }
+
+    private func rescanDirectory(_ url: URL) {
+        let key = rescanKey(for: url)
+        guard !listingStore.isActivelyDeleting(key) else { return }
+        if let existing = activeRescans.removeValue(forKey: key) {
+            var old = existing
+            old.discard = true
+            old.gate.requestStop()
+            listingStore.cancelWriter(old.writerID)
+        }
+        invalidateListings(at: url)
+
+        let writerID = UUID()
+        let generation = nextGeneration
+        nextGeneration += 1
+        let gate = AnalyzePauseGate()
+        let store = listingStore
+        store.registerWriter(writerID, generation: generation)
+        activeRescans[key] = RescanRun(key: key, url: url, gate: gate, writerID: writerID, generation: generation)
+        updateProtectedRoots()
+
+        let listingHandler: @Sendable (URL, AnalyzeDirectorySnapshot) -> Void = { [weak self] directory, snapshot in
+            let listing = AnalyzeCache.Listing(
+                items: snapshot.items, totalBytes: snapshot.totalBytes,
+                rootInaccessible: snapshot.rootInaccessible, scannedAt: snapshot.scannedAt)
+            if !store.store(listing, path: directory.standardizedFileURL.path, writer: writerID) {
+                gate.requestStop()
+                Task { @MainActor in
+                    self?.errorMessage = L10n.text("The analysis cache is full or unavailable. Scanning was paused to preserve directory details.")
+                }
+            }
+        }
+        let deletedCheck: @Sendable (URL) -> Bool = { directory in
+            store.isDeleted(directory.standardizedFileURL.path, writer: writerID)
+        }
+        let progressHandler: @Sendable (AnalyzeScanProgress) -> Void = { [weak self] value in
+            Task { @MainActor in
+                guard let self, let active = self.activeRescans[key], active.writerID == writerID, !active.discard else { return }
+                guard !store.isDeleted(key, writer: writerID) else { return }
+                self.syncAncestors(for: url, newSize: value.scannedBytes)
+            }
+        }
+
+        let work = Task.detached(priority: .userInitiated) {
+            AnalyzeScanner.scan(
+                root: url,
+                progress: progressHandler,
+                isCancelled: { gate.shouldStop() },
+                onListing: listingHandler,
+                cachedListing: nil,
+                isDeleted: deletedCheck)
+        }
+
+        Task {
+            let result = await work.value
+            store.finishWriter(writerID)
+            defer {
+                self.pruneCompletedTombstones()
+                self.updateProtectedRoots()
+            }
+            guard let finished = self.activeRescans[key], finished.writerID == writerID else { return }
+            self.activeRescans.removeValue(forKey: key)
+            guard !finished.discard, !result.wasCancelled else { return }
+            guard !store.isDeleted(key, writer: writerID) else { return }
+            let filteredItems = result.items.filter {
+                !store.isDeleted($0.url.standardizedFileURL.path, writer: writerID)
+            }
+            let total = filteredItems.filter { !$0.isInaccessible }.reduce(UInt64(0)) { $0 &+ $1.size }
+            let now = Date()
+            self.cache.store(
+                AnalyzeCache.Listing(
+                    items: filteredItems, totalBytes: total,
+                    rootInaccessible: result.rootInaccessible, scannedAt: now),
+                for: url)
+            self.syncAncestors(for: url, newSize: total, persistToCache: true)
+            self.persist(immediate: !self.isActive)
+        }
+    }
+
+    private func rescanAgent(_ agent: AnalyzeAgent, item: AnalyzeItem) {
+        let key = rescanKey(for: item.url)
+        if let existing = activeRescans.removeValue(forKey: key) {
+            var old = existing
+            old.discard = true
+            old.gate.requestStop()
+            listingStore.cancelWriter(old.writerID)
+        }
+        for existingPath in agentPaths[agent.id] ?? [] {
+            invalidateListings(at: existingPath.url)
+        }
+        for path in agent.paths {
+            invalidateListings(at: Self.homeURL.appendingPathComponent(path, isDirectory: true))
+        }
+
+        let writerID = UUID()
+        let generation = nextGeneration
+        nextGeneration += 1
+        let gate = AnalyzePauseGate()
+        let store = listingStore
+        store.registerWriter(writerID, generation: generation)
+        activeRescans[key] = RescanRun(key: key, url: item.url, gate: gate, writerID: writerID, generation: generation)
+        updateProtectedRoots()
+
+        let listingHandler: @Sendable (URL, AnalyzeDirectorySnapshot) -> Void = { [weak self] directory, snapshot in
+            let listing = AnalyzeCache.Listing(
+                items: snapshot.items, totalBytes: snapshot.totalBytes,
+                rootInaccessible: snapshot.rootInaccessible, scannedAt: snapshot.scannedAt)
+            if !store.store(listing, path: directory.standardizedFileURL.path, writer: writerID) {
+                gate.requestStop()
+                Task { @MainActor in
+                    self?.errorMessage = L10n.text("The analysis cache is full or unavailable. Scanning was paused to preserve directory details.")
+                }
+            }
+        }
+        let deletedCheck: @Sendable (URL) -> Bool = { directory in
+            store.isDeleted(directory.standardizedFileURL.path, writer: writerID)
+        }
+        let home = Self.homeURL
+        let work = Task.detached(priority: .userInitiated) {
+            AnalyzeAgentScan.scan(
+                home: home,
+                agents: [agent],
+                isCancelled: { gate.shouldStop() },
+                onListing: listingHandler,
+                cachedListing: nil,
+                isDeleted: deletedCheck)
+        }
+
+        Task {
+            let result = await work.value
+            store.finishWriter(writerID)
+            defer {
+                self.pruneCompletedTombstones()
+                self.updateProtectedRoots()
+            }
+            guard let finished = self.activeRescans[key], finished.writerID == writerID else { return }
+            self.activeRescans.removeValue(forKey: key)
+            guard !finished.discard, !result.wasCancelled else { return }
+
+            let paths = (result.paths[agent.id] ?? []).filter {
+                !store.isDeleted($0.url.standardizedFileURL.path, writer: writerID)
+            }
+            self.agentPaths[agent.id] = paths.isEmpty ? nil : paths
+            let agentURL = AnalyzeAgentScan.url(for: agent)
+            if !self.agentsStack.isEmpty {
+                var roots = self.agentsStack[0].items.filter { $0.url != agentURL } + result.agents
+                roots.sort { $0.size > $1.size }
+                self.agentsStack[0].items = roots
+                self.agentsStack[0].totalBytes = roots.reduce(UInt64(0)) { $0 &+ $1.size }
+                self.cache.agents = AnalyzeCache.Agents(
+                    agents: roots, paths: self.agentPaths,
+                    scannedAt: self.agentsStack[0].scannedAt ?? Date())
+            }
+            if let index = self.agentsStack.firstIndex(where: { $0.url == agentURL }) {
+                let total = paths.reduce(UInt64(0)) { $0 &+ $1.size }
+                self.agentsStack[index].items = paths
+                self.agentsStack[index].totalBytes = total
+                self.agentsStack[index].scannedAt = Date()
+            }
+            self.persist(immediate: !self.isActive)
+        }
+    }
+
+    /// 某个目录（重新）扫完后，同步更新导航栈、Agent 块、下载页和上级缓存里已经显示的对应条目与总计。
+    private func syncAncestors(for url: URL, newSize: UInt64, persistToCache: Bool = false) {
+        let targetPath = url.standardizedFileURL.path
+        func updateList(_ items: inout [AnalyzeItem]) -> Int64? {
+            var delta: Int64?
+            for idx in items.indices {
+                let entryPath = items[idx].url.standardizedFileURL.path
+                if items[idx].url.isFileURL, entryPath == targetPath {
+                    let oldSize = items[idx].size
+                    delta = Int64(clamping: newSize) - Int64(clamping: oldSize)
+                    items[idx] = AnalyzeItem(
+                        url: items[idx].url, name: items[idx].name, isDirectory: items[idx].isDirectory,
+                        size: newSize, isInaccessible: items[idx].isInaccessible)
+                }
+            }
+            if delta != nil {
+                items.sort { $0.size == $1.size ? $0.name < $1.name : $0.size > $1.size }
+            }
+            return delta
+        }
+
+        for target in [Tab.items, .agents] {
+            mutateStack(target) { stack in
+                for index in stack.indices {
+                    var updatedFrame = false
+                    if let delta = updateList(&stack[index].items) {
+                        stack[index].totalBytes = applyDelta(stack[index].totalBytes, delta)
+                        updatedFrame = true
+                    } else if stack[index].url.isFileURL,
+                              AnalyzeListingStore.isStrictDescendant(targetPath, of: stack[index].url.standardizedFileURL.path) {
+                        for itemIndex in stack[index].items.indices {
+                            let entry = stack[index].items[itemIndex]
+                            if entry.url.isFileURL,
+                               AnalyzeListingStore.isStrictDescendant(targetPath, of: entry.url.standardizedFileURL.path),
+                               let updated = listingStore.completedSnapshot(for: entry.url.standardizedFileURL.path) {
+                                let delta = Int64(clamping: updated.totalBytes) - Int64(clamping: entry.size)
+                                stack[index].items[itemIndex] = AnalyzeItem(
+                                    url: entry.url, name: entry.name, isDirectory: entry.isDirectory,
+                                    size: updated.totalBytes, isInaccessible: updated.rootInaccessible)
+                                stack[index].totalBytes = applyDelta(stack[index].totalBytes, delta)
+                                updatedFrame = true
+                            }
+                        }
+                        if updatedFrame {
+                            stack[index].items.sort { $0.size == $1.size ? $0.name < $1.name : $0.size > $1.size }
+                        }
+                    }
+                    if persistToCache, updatedFrame, stack[index].url.isFileURL, !stack[index].isScanning {
+                        let frame = stack[index]
+                        let listing = AnalyzeCache.Listing(
+                            items: frame.items,
+                            totalBytes: frame.totalBytes,
+                            rootInaccessible: frame.rootInaccessible,
+                            scannedAt: frame.scannedAt ?? Date())
+                        cache.store(listing, for: frame.url)
+                        _ = listingStore.store(listing, path: frame.url.standardizedFileURL.path)
+                    }
+                }
+            }
+        }
+
+        if let delta = updateList(&oldDownloads) {
+            if var cachedDownloads = cache.downloads {
+                cachedDownloads.items = oldDownloads
+                cache.downloads = cachedDownloads
+            }
+            _ = delta
+        }
+
+        if let agent = AnalyzeClassifier.agent(for: url, home: Self.homeURL),
+           var paths = agentPaths[agent.id],
+           let delta = updateList(&paths) {
+            agentPaths[agent.id] = paths
+            if !agentsStack.isEmpty {
+                let agentURL = AnalyzeAgentScan.url(for: agent)
+                if let idx = agentsStack[0].items.firstIndex(where: { $0.url == agentURL }) {
+                    let entry = agentsStack[0].items[idx]
+                    agentsStack[0].items[idx] = AnalyzeItem(
+                        url: entry.url, name: entry.name, isDirectory: entry.isDirectory,
+                        size: applyDelta(entry.size, delta), isInaccessible: entry.isInaccessible)
+                    agentsStack[0].items.sort { $0.size == $1.size ? $0.name < $1.name : $0.size > $1.size }
+                    agentsStack[0].totalBytes = applyDelta(agentsStack[0].totalBytes, delta)
+                }
+            }
+            if var agents = cache.agents {
+                agents.paths = agentPaths
+                if !agentsStack.isEmpty { agents.agents = agentsStack[0].items }
+                cache.agents = agents
+            }
+        }
+    }
+
+    private func applyDelta(_ value: UInt64, _ delta: Int64) -> UInt64 {
+        if delta >= 0 { return value &+ UInt64(delta) }
+        let abs = UInt64(-delta)
+        return value > abs ? value - abs : 0
+    }
+
     /// 右键菜单"删除…"：选中它，走和底部按钮一样的二次确认，确认后移到废纸篓。
     func requestTrash(_ item: AnalyzeItem) {
         requestRemoval(item, mode: .trash)
@@ -780,95 +1196,184 @@ final class AnalyzeModel {
     }
 
     private func requestRemoval(_ item: AnalyzeItem, mode: RemovalMode) {
-        guard !isDeleting, !directories(of: item).isEmpty else { return }
+        let dirs = directories(of: item)
+        guard !dirs.isEmpty,
+              dirs.contains(where: { !listingStore.isActivelyDeleting($0.url.standardizedFileURL.path) })
+        else { return }
         selection = item.url
         removalMode = mode
         pendingTrash = item
     }
 
-    /// 先收齐后台扫描的最后结果，再删除并同步状态，避免旧快照把条目加回来。
+    private struct RemovalTarget: Sendable {
+        let item: AnalyzeItem
+        let diskBackup: AnalyzeCache.Listing?
+        let memoryBackup: AnalyzeCache.Listing?
+    }
+
+    /// 确认删除后立即在视图和缓存中移除并标记墓碑（不阻塞界面和现有扫描），实际磁盘删除在后台并行执行。
     func confirmRemoval(_ confirmedItem: AnalyzeItem? = nil, mode: RemovalMode? = nil) async {
-        guard !isDeleting, let item = confirmedItem ?? pendingTrash else { return }
-        let directories = directories(of: item)
+        guard let item = confirmedItem ?? pendingTrash else { return }
+        let rawDirectories = directories(of: item)
+        guard !rawDirectories.isEmpty else { return }
         let permanent = (mode ?? removalMode) == .permanent
         pendingTrash = nil
-        isDeleting = true
-        let downloadsTask = oldDownloadsTask
-        downloadsTask?.cancel()
-        if let writer = oldDownloadsWriterID { listingStore.cancelWriter(writer) }
-        oldDownloadsWriterID = nil
-        oldDownloadsToken &+= 1
-        oldDownloadsTask = nil
-        for run in runs.values { run.gate.requestStop() }
-        if !runs.isEmpty {
-            await withCheckedContinuation { scanWaiters.append($0) }
-        }
-        if let downloadsTask { _ = await downloadsTask.value }
-        var failures: [String] = []
-        for original in directories {
-            // 确认框打开时可能还在扫描；等待停稳后使用最终已量到的大小扣减。
-            let measured = listingStore.listing(for: AnalyzeCache.key(original.url))?.totalBytes
-                ?? cache.listing(for: original.url)?.totalBytes
+
+        let deleteGen = nextGeneration
+        nextGeneration += 1
+        var targets: [RemovalTarget] = []
+
+        for original in rawDirectories {
+            let path = original.url.standardizedFileURL.path
+            guard !listingStore.isActivelyDeleting(path) else { continue }
+            let diskBackup = listingStore.listing(for: path)
+            let memoryBackup = cache.listing(for: original.url)
+            let measured = diskBackup?.totalBytes
+                ?? memoryBackup?.totalBytes
                 ?? cache.listing(for: original.url.deletingLastPathComponent())?.items
-                    .first(where: { $0.url == original.url })?.size
+                    .first(where: { $0.url.standardizedFileURL.path == path })?.size
+                ?? currentVisibleSize(for: original.url)
                 ?? original.size
             let directory = AnalyzeItem(
                 url: original.url, name: original.name, isDirectory: original.isDirectory,
                 size: measured, isInaccessible: original.isInaccessible)
-            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
+
+            cancelRescans(covering: original.url)
+            listingStore.beginDeletion(path: path, generation: deleteGen)
+            forget(directory)
+            targets.append(RemovalTarget(item: directory, diskBackup: diskBackup, memoryBackup: memoryBackup))
+        }
+
+        guard !targets.isEmpty else { return }
+
+        if let agentID = AnalyzeAgentScan.agentID(from: item.url), agentPaths[agentID]?.isEmpty != false {
+            removeEmptyAgentBlock(agentID: agentID, agentURL: item.url)
+        }
+        persist(immediate: true)
+
+        let results = await Task.detached(priority: .utility) { () -> [(RemovalTarget, String?)] in
+            var outcomes: [(RemovalTarget, String?)] = []
+            outcomes.reserveCapacity(targets.count)
+            for target in targets {
                 do {
                     if permanent {
-                        try FileManager.default.removeItem(at: directory.url)
+                        try FileManager.default.removeItem(at: target.item.url)
                     } else {
-                        try FileManager.default.trashItem(at: directory.url, resultingItemURL: nil)
+                        try FileManager.default.trashItem(at: target.item.url, resultingItemURL: nil)
                     }
-                    return nil
+                    outcomes.append((target, nil))
                 } catch {
-                    return directory.url.path + ": " + error.localizedDescription
+                    outcomes.append((target, target.item.url.path + ": " + error.localizedDescription))
                 }
-            }.value
+            }
+            return outcomes
+        }.value
+
+        var failures: [String] = []
+        for (target, failure) in results {
+            let path = target.item.url.standardizedFileURL.path
+            listingStore.endDeletion(path: path, generation: deleteGen, succeeded: failure == nil)
             if let failure {
                 failures.append(failure)
-            } else {
-                forget(directory)
+                restoreFailedRemoval(target)
             }
         }
-        // Agent 块的目录都移走了，块本身也去掉。
-        if let agentID = AnalyzeAgentScan.agentID(from: item.url), agentPaths[agentID]?.isEmpty != false {
-            mutateStack(.agents) { stack in
-                for index in stack.indices { stack[index].items.removeAll { $0.url == item.url } }
-            }
-            cache.agents?.agents.removeAll { $0.url == item.url }
-            persist()
-            if selection == item.url { selection = nil }
-        }
-        isDeleting = false
+        pruneCompletedTombstones()
+        persist(immediate: !isActive)
+
         if !failures.isEmpty {
             let title = permanent
                 ? L10n.text("Couldn’t permanently delete the item.")
                 : L10n.text("Couldn’t move the item to the Trash.")
             errorMessage = title + "\n\n" + failures.joined(separator: "\n")
         }
-        if isActive {
-            resumeIfNeeded(.items)
-            resumeIfNeeded(.agents)
-            if downloadsTask != nil { refreshOldDownloads(force: true) }
+    }
+
+    private func currentVisibleSize(for url: URL) -> UInt64? {
+        let path = url.standardizedFileURL.path
+        for listing in itemsStack + agentsStack {
+            if let match = listing.items.first(where: { $0.url.isFileURL && $0.url.standardizedFileURL.path == path }) {
+                return match.size
+            }
+        }
+        return oldDownloads.first(where: { $0.url.standardizedFileURL.path == path })?.size
+    }
+
+    private func cancelRescans(covering url: URL) {
+        let deletedPath = url.standardizedFileURL.path
+        for (key, rescan) in activeRescans where rescan.url.isFileURL {
+            let rescanPath = rescan.url.standardizedFileURL.path
+            if AnalyzeListingStore.isSameOrDescendant(rescanPath, of: deletedPath)
+                || AnalyzeListingStore.isStrictDescendant(deletedPath, of: rescanPath) {
+                if AnalyzeListingStore.isSameOrDescendant(rescanPath, of: deletedPath) {
+                    var cancelled = rescan
+                    cancelled.discard = true
+                    cancelled.gate.requestStop()
+                    listingStore.cancelWriter(cancelled.writerID)
+                    activeRescans.removeValue(forKey: key)
+                }
+            }
+        }
+    }
+
+    private func removeEmptyAgentBlock(agentID: String, agentURL: URL) {
+        agentPaths.removeValue(forKey: agentID)
+        mutateStack(.agents) { stack in
+            for index in stack.indices { stack[index].items.removeAll { $0.url == agentURL } }
+        }
+        cache.agents?.agents.removeAll { $0.url == agentURL }
+        if selection == agentURL { selection = nil }
+    }
+
+    private func restoreFailedRemoval(_ target: RemovalTarget) {
+        let item = target.item
+        let path = item.url.standardizedFileURL.path
+        let parentPath = item.url.deletingLastPathComponent().standardizedFileURL.path
+        if let diskBackup = target.diskBackup {
+            listingStore.restoreListing(diskBackup, at: path)
+        }
+        if let memoryBackup = target.memoryBackup {
+            cache.store(memoryBackup, for: item.url)
+        }
+        for targetTab in [Tab.items, .agents] {
+            mutateStack(targetTab) { stack in
+                for index in stack.indices where stack[index].url.isFileURL {
+                    let framePath = stack[index].url.standardizedFileURL.path
+                    if framePath == parentPath {
+                        if !stack[index].items.contains(where: { $0.url.standardizedFileURL.path == path }) {
+                            stack[index].items.append(item)
+                            stack[index].items.sort { $0.size == $1.size ? $0.name < $1.name : $0.size > $1.size }
+                            stack[index].totalBytes &+= item.size
+                        }
+                    } else if AnalyzeListingStore.isStrictDescendant(path, of: framePath) {
+                        for idx in stack[index].items.indices {
+                            let entry = stack[index].items[idx]
+                            if entry.url.isFileURL,
+                               AnalyzeListingStore.isStrictDescendant(path, of: entry.url.standardizedFileURL.path) {
+                                stack[index].items[idx] = AnalyzeItem(
+                                    url: entry.url, name: entry.name, isDirectory: entry.isDirectory,
+                                    size: entry.size &+ item.size, isInaccessible: entry.isInaccessible)
+                            }
+                        }
+                        stack[index].totalBytes &+= item.size
+                    }
+                }
+            }
         }
     }
 
     /// 从各个列表里去掉已经移走的条目，并把包含它的条目和上级目录的总量减掉（两页都要改）。
     private func forget(_ item: AnalyzeItem) {
         let url = item.url
-        let childPrefix = url.path + "/"
+        let deletedPath = url.standardizedFileURL.path
         let home = Self.homeURL
 
         /// 一层列表：去掉它本身，包含它的条目缩小；列表总量在它属于这一层时减掉。
         func prune(_ items: inout [AnalyzeItem]) -> Bool {
             var touched = false
             items = items.compactMap { entry in
-                if entry.url.standardizedFileURL.path == url.standardizedFileURL.path
-                    && entry.url.isFileURL == url.isFileURL
-                    || (entry.url.isFileURL && Self.isDescendant(entry.url, of: url)) {
+                if entry.url.isFileURL, url.isFileURL,
+                   AnalyzeListingStore.isSameOrDescendant(entry.url.standardizedFileURL.path, of: deletedPath) {
                     touched = true
                     return nil
                 }
@@ -883,16 +1388,30 @@ final class AnalyzeModel {
 
         for target in [Tab.items, .agents] {
             mutateStack(target) { stack in
-                for index in stack.indices {
-                    if stack[index].url == url || Self.isDescendant(stack[index].url, of: url) {
-                        stack[index].items = []
-                        stack[index].totalBytes = 0
-                        stack[index].isScanning = false
-                        stack[index].scanID = nil
-                        stack[index].checkpoint = nil
-                        stack[index].rootInaccessible = true
-                        continue
+                if let deadIndex = stack.firstIndex(where: {
+                    $0.url.isFileURL && url.isFileURL
+                        && AnalyzeListingStore.isSameOrDescendant($0.url.standardizedFileURL.path, of: deletedPath)
+                }) {
+                    for dead in stack[deadIndex...] {
+                        if let id = dead.scanID {
+                            runs[id]?.discard = true
+                            if let writerID = runs[id]?.writerID { listingStore.cancelWriter(writerID) }
+                            runs[id]?.gate.requestStop()
+                        }
                     }
+                    if deadIndex > 0 {
+                        stack.removeSubrange(deadIndex...)
+                    } else {
+                        stack[0].items = []
+                        stack[0].totalBytes = 0
+                        stack[0].isScanning = false
+                        stack[0].scanID = nil
+                        stack[0].checkpoint = nil
+                        stack[0].rootInaccessible = true
+                    }
+                }
+
+                for index in stack.indices {
                     // 停在检查点上的层：检查点里记的也去掉，接着扫时才不会把它算回来。
                     if case .directory(var checkpoint)? = stack[index].checkpoint {
                         checkpoint.forget(item)
@@ -902,14 +1421,19 @@ final class AnalyzeModel {
                         stack[index].checkpoint = .agents(checkpoint)
                     }
                     let touched = prune(&stack[index].items)
-                    if touched || Self.isDescendant(url, of: stack[index].url) {
+                    if touched || (url.isFileURL && Self.isDescendant(url, of: stack[index].url)) {
                         stack[index].totalBytes = Self.subtract(stack[index].totalBytes, item.size)
                     }
                 }
             }
         }
-        for key in agentPaths.keys {
+        for key in Array(agentPaths.keys) {
             _ = prune(&agentPaths[key, default: []])
+            if agentPaths[key]?.isEmpty == true, agentsStack.first?.isScanning == false {
+                if let agent = AnalyzeClassifier.agents.first(where: { $0.id == key }) {
+                    removeEmptyAgentBlock(agentID: key, agentURL: AnalyzeAgentScan.url(for: agent))
+                }
+            }
         }
         // 缓存里的也改掉，免得下次打开又看到已经删掉的东西。
         listingStore.forget(item)
@@ -924,9 +1448,15 @@ final class AnalyzeModel {
             for key in agents.paths.keys { _ = prune(&agents.paths[key, default: []]) }
             cache.agents = agents
         }
-        persist()
-        oldDownloads.removeAll { $0.url == url || $0.url.path.hasPrefix(childPrefix) }
-        if selection == url { selection = nil }
+        if url.isFileURL {
+            oldDownloads.removeAll {
+                AnalyzeListingStore.isSameOrDescendant($0.url.standardizedFileURL.path, of: deletedPath)
+            }
+        }
+        if let selection, selection.isFileURL, url.isFileURL,
+           AnalyzeListingStore.isSameOrDescendant(selection.standardizedFileURL.path, of: deletedPath) {
+            self.selection = nil
+        }
     }
 
     /// `entry` 是否包含 `url`：普通文件夹看路径；Agent 页第一层的 Agent 块看 `url` 是不是这个 Agent 的。
@@ -938,9 +1468,10 @@ final class AnalyzeModel {
     }
 
     private static func isDescendant(_ url: URL, of directory: URL) -> Bool {
-        guard directory.isFileURL else { return false }
-        let prefix = directory.path.hasSuffix("/") ? directory.path : directory.path + "/"
-        return url.path.hasPrefix(prefix)
+        guard directory.isFileURL, url.isFileURL else { return false }
+        return AnalyzeListingStore.isStrictDescendant(
+            url.standardizedFileURL.path,
+            of: directory.standardizedFileURL.path)
     }
 
     private static func subtract(_ total: UInt64, _ size: UInt64) -> UInt64 {

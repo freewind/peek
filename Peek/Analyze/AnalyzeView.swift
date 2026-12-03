@@ -53,7 +53,6 @@ struct AnalyzeView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.recheckFullDiskAccess()
         }
-        .disabled(model.isDeleting)
         .alert(
             model.removalMode == .permanent
                 ? Text("Permanently delete “\(model.pendingTrash?.name ?? "")”?")
@@ -376,7 +375,7 @@ struct AnalyzeView: View {
     }
 
     private var statusPill: some View {
-        let isActiveScan = (model.tab.isBrowsable && model.isScanning && !model.isPaused)
+        let isActiveScan = (model.tab.isBrowsable && ((model.isScanning && !model.isPaused) || model.isRescanning))
             || (model.tab == .oldDownloads && model.isScanningDownloads)
 
         return HStack(spacing: 6) {
@@ -391,6 +390,8 @@ struct AnalyzeView: View {
                 } else {
                     Text("Scanning… \(sizeText(model.progress.scannedBytes)) · \(model.progress.itemCount) items")
                 }
+            } else if model.tab.isBrowsable, model.isRescanning {
+                Text("Scanning…")
             } else if model.tab == .oldDownloads, model.isScanningDownloads {
                 Text("Scanning…")
             } else {
@@ -439,8 +440,10 @@ struct AnalyzeView: View {
                         onEnter: { model.enter($0) },
                         onShowAll: { layout = .list },
                         onReveal: { model.reveal($0) },
+                        onRescan: { model.rescan($0) },
                         onTrash: { model.requestTrash($0) },
-                        onDelete: { model.requestDelete($0) })
+                        onDelete: { model.requestDelete($0) },
+                        canActOnVirtualItem: { model.canEnterAgent($0) })
                     if !model.items.isEmpty {
                         Rectangle()
                             .fill(PanelPalette.divider)
@@ -554,6 +557,7 @@ struct AnalyzeView: View {
                                 AnalyzeItemMenu(
                                     item: item,
                                     onReveal: { model.reveal($0) },
+                                    onRescan: { model.rescan($0) },
                                     onTrash: { model.requestTrash($0) },
                                     onDelete: { model.requestDelete($0) })
                             }

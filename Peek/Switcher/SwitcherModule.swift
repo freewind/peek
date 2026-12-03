@@ -176,7 +176,7 @@ final class SwitcherModule: FeatureModule {
     }
 
     /// 只列有 Dock 图标的普通应用。
-    private static func isListed(_ app: NSRunningApplication) -> Bool {
+    nonisolated private static func isListed(_ app: NSRunningApplication) -> Bool {
         app.activationPolicy == .regular && !app.isTerminated
     }
 

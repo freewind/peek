@@ -102,4 +102,93 @@ final class AnalyzeListingStoreTests: XCTestCase {
         let bytes = try FileManager.default.attributesOfItem(atPath: database.path)[.size] as? Int ?? 0
         XCTAssertLessThanOrEqual(bytes, budget)
     }
+
+    func testScannerReusesCompletedSubtreesUntilInvalidated() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("peek-reuse-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sub1 = root.appendingPathComponent("sub1", isDirectory: true)
+        let sub2 = root.appendingPathComponent("sub2", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub1, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sub2, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4_096).write(to: sub1.appendingPathComponent("f1"))
+        try Data(repeating: 2, count: 8_192).write(to: sub2.appendingPathComponent("f2"))
+
+        let store = AnalyzeListingStore(url: root.appendingPathComponent("v2.sqlite"))
+        let firstSub1 = AnalyzeScanner.scan(root: sub1, onListing: { url, snap in
+            _ = store.store(AnalyzeCache.Listing(
+                items: snap.items, totalBytes: snap.totalBytes,
+                rootInaccessible: snap.rootInaccessible, scannedAt: snap.scannedAt),
+                path: url.standardizedFileURL.path)
+        })
+        // 在已扫完的 sub1 里新增文件，父扫描应直接复用缓存结果而不重走 sub1。
+        try Data(repeating: 3, count: 16_384).write(to: sub1.appendingPathComponent("f1-new"))
+        let parentScan = AnalyzeScanner.scan(
+            root: root,
+            cachedListing: { store.completedSnapshot(for: $0.standardizedFileURL.path) })
+        let sub1Item = try XCTUnwrap(parentScan.items.first { $0.name == "sub1" })
+        let sub2Item = try XCTUnwrap(parentScan.items.first { $0.name == "sub2" })
+        XCTAssertEqual(sub1Item.size, firstSub1.totalBytes)
+        XCTAssertGreaterThan(sub2Item.size, 0)
+
+        // 清掉 sub1 缓存后（模拟右键重扫），才会看到新增文件。
+        store.invalidateTree(at: sub1.standardizedFileURL.path)
+        let rescanned = AnalyzeScanner.scan(
+            root: sub1,
+            cachedListing: { store.completedSnapshot(for: $0.standardizedFileURL.path) })
+        XCTAssertGreaterThan(rescanned.totalBytes, firstSub1.totalBytes)
+    }
+
+    func testScannerSkipsDeletedSubtreeMidScan() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("peek-skip-del-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let doomed = root.appendingPathComponent("doomed/inner", isDirectory: true)
+        let keeper = root.appendingPathComponent("keeper", isDirectory: true)
+        try FileManager.default.createDirectory(at: doomed, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: keeper, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4_096).write(to: doomed.appendingPathComponent("a"))
+        try Data(repeating: 2, count: 4_096).write(to: keeper.appendingPathComponent("b"))
+
+        let store = AnalyzeListingStore(url: root.appendingPathComponent("v2.sqlite"))
+        let writer = UUID()
+        store.registerWriter(writer, generation: 1)
+        let doomedRoot = root.appendingPathComponent("doomed", isDirectory: true)
+        let result = AnalyzeScanner.scan(
+            root: root,
+            onListing: { url, snap in
+                _ = store.store(AnalyzeCache.Listing(
+                    items: snap.items, totalBytes: snap.totalBytes,
+                    rootInaccessible: snap.rootInaccessible, scannedAt: snap.scannedAt),
+                    path: url.standardizedFileURL.path, writer: writer)
+            },
+            isDeleted: { url in
+                if url.lastPathComponent == "a" {
+                    store.beginDeletion(path: doomedRoot.standardizedFileURL.path, generation: 2)
+                }
+                return store.isDeleted(url.standardizedFileURL.path, writer: writer)
+            })
+        XCTAssertFalse(result.wasCancelled)
+        XCTAssertFalse(result.items.contains { $0.name == "doomed" })
+        XCTAssertTrue(result.items.contains { $0.name == "keeper" })
+        XCTAssertNil(store.listing(for: doomedRoot.path))
+        XCTAssertNil(store.listing(for: doomed.path))
+    }
+
+    func testTombstoneBlocksOlderWriterButAllowsLaterRescan() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("peek-tombstone-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AnalyzeListingStore(url: root.appendingPathComponent("v2.sqlite"))
+        let oldWriter = UUID()
+        let newWriter = UUID()
+        store.registerWriter(oldWriter, generation: 1)
+        store.beginDeletion(path: "/a/b", generation: 2)
+        store.endDeletion(path: "/a/b", generation: 2, succeeded: true)
+
+        _ = store.store(listing(path: "/a/b"), path: "/a/b", writer: oldWriter)
+        XCTAssertNil(store.listing(for: "/a/b"))
+
+        store.clearCompletedTombstones(under: "/a/b")
+        store.registerWriter(newWriter, generation: 3)
+        _ = store.store(listing(path: "/a/b"), path: "/a/b", writer: newWriter)
+        XCTAssertNotNil(store.listing(for: "/a/b"))
+    }
 }

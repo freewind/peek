@@ -139,4 +139,83 @@ final class AnalyzeRemovalTests: XCTestCase {
         XCTAssertNotNil(model.errorMessage)
         XCTAssertTrue(model.items.contains { $0.url == item.url })
     }
+
+    @MainActor
+    func testRescanSingleDirectoryUpdatesTargetAndParentTotal() async throws {
+        let root = try makeTree()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try await scannedModel(root: root)
+        let target = try XCTUnwrap(model.items.first { $0.name == "other" })
+        let beforeTargetSize = target.size
+        let beforeTotal = model.totalBytes
+
+        try Data(repeating: 9, count: 32_768).write(to: target.url.appendingPathComponent("extra"))
+        model.rescan(target)
+        for _ in 0..<500 {
+            if !model.isRescanning { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.isRescanning)
+        let updated = try XCTUnwrap(model.items.first { $0.name == "other" })
+        XCTAssertGreaterThan(updated.size, beforeTargetSize)
+        XCTAssertEqual(model.totalBytes, beforeTotal - beforeTargetSize + updated.size)
+    }
+
+    func testCheckpointForgetHandlesStartupDiskRoot() {
+        var checkpoint = AnalyzeScanCheckpoint(
+            finished: [
+                AnalyzeItem(
+                    url: URL(fileURLWithPath: "/Applications", isDirectory: true),
+                    name: "Applications", isDirectory: true, size: 500, isInaccessible: false),
+            ],
+            frames: [
+                .init(
+                    path: "/",
+                    doneNames: ["Applications", "Users"],
+                    doneBytes: 1_500,
+                    items: [
+                        AnalyzeItem(
+                            url: URL(fileURLWithPath: "/Users", isDirectory: true),
+                            name: "Users", isDirectory: true, size: 1_000, isInaccessible: false),
+                    ]),
+            ],
+            scannedBytes: 1_500,
+            itemCount: 2)
+        let users = AnalyzeItem(
+            url: URL(fileURLWithPath: "/Users", isDirectory: true),
+            name: "Users", isDirectory: true, size: 1_000, isInaccessible: false)
+        XCTAssertTrue(checkpoint.forget(users))
+        XCTAssertEqual(checkpoint.frames[0].doneNames, ["Applications"])
+        XCTAssertEqual(checkpoint.frames[0].doneBytes, 500)
+        XCTAssertEqual(checkpoint.frames[0].items?.count, 0)
+        XCTAssertEqual(checkpoint.scannedBytes, 500)
+    }
+
+    @MainActor
+    func testDeletionDoesNotPauseOrCancelActiveScan() async throws {
+        let root = try makeTree()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // 制造足够多小文件让扫描持续一小段时间，便于覆盖并发删除窗口。
+        let heavy = root.appendingPathComponent("heavy", isDirectory: true)
+        try FileManager.default.createDirectory(at: heavy, withIntermediateDirectories: true)
+        for index in 0..<250 {
+            try Data(repeating: 1, count: 1_024).write(to: heavy.appendingPathComponent("f\(index)"))
+        }
+        let model = try await scannedModel(root: root)
+        let target = try XCTUnwrap(model.items.first { $0.name == "a" })
+        model.refresh()
+        XCTAssertTrue(model.isScanning)
+        model.requestDelete(target)
+        // confirmRemoval 应立刻移除条目，且不中断正在跑的扫描。
+        let deleteTask = Task { await model.confirmRemoval() }
+        XCTAssertFalse(model.items.contains { $0.url == target.url })
+        XCTAssertTrue(model.isScanning)
+        await deleteTask.value
+        for _ in 0..<1_000 {
+            if !model.isScanning { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.isScanning)
+        XCTAssertFalse(model.items.contains { $0.url == target.url })
+    }
 }

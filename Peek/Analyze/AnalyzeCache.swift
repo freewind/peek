@@ -100,14 +100,14 @@ struct AnalyzeCache: Codable, Sendable {
             listing.items = listing.items.compactMap { entry in
                 let entryPath = entry.url.standardizedFileURL.path
                 if entryPath == path { return nil }
-                guard path.hasPrefix(entryPath + "/") else { return entry }
+                guard AnalyzeListingStore.isStrictDescendant(path, of: entryPath) else { return entry }
                 return AnalyzeItem(
                     url: entry.url, name: entry.name, isDirectory: entry.isDirectory,
                     size: entry.size > removed.size ? entry.size - removed.size : 0,
                     isInaccessible: entry.isInaccessible)
             }
             listing.totalBytes = listing.totalBytes > removed.size ? listing.totalBytes - removed.size : 0
-            listing.checkpoint?.forget(removed)
+            _ = listing.checkpoint?.forget(removed)
             listings[key] = listing
         }
         if var downloads {
@@ -158,35 +158,52 @@ struct AnalyzeCache: Codable, Sendable {
 
 extension AnalyzeScanCheckpoint {
     /// 文件移到废纸篓后：检查点里扫完的子项和各层的已量合计都把它去掉，接着扫时不会算回来。
-    mutating func forget(_ removed: AnalyzeItem) {
+    @discardableResult
+    mutating func forget(_ removed: AnalyzeItem) -> Bool {
         let path = removed.url.standardizedFileURL.path
+        var touched = false
         finished = finished.compactMap { entry in
             let entryPath = entry.url.standardizedFileURL.path
-            if entryPath == path { return nil }
-            guard path.hasPrefix(entryPath + "/") else { return entry }
+            if entryPath == path {
+                touched = true
+                return nil
+            }
+            guard AnalyzeListingStore.isStrictDescendant(path, of: entryPath) else { return entry }
+            touched = true
             return AnalyzeItem(
                 url: entry.url, name: entry.name, isDirectory: entry.isDirectory,
                 size: entry.size > removed.size ? entry.size - removed.size : 0,
                 isInaccessible: entry.isInaccessible)
         }
-        frames.removeAll { $0.path == path || $0.path.hasPrefix(path + "/") }
-        for index in frames.indices where path.hasPrefix(frames[index].path + "/") {
+        let frameCountBefore = frames.count
+        frames.removeAll { AnalyzeListingStore.isSameOrDescendant($0.path, of: path) }
+        if frames.count != frameCountBefore { touched = true }
+        for index in frames.indices where AnalyzeListingStore.isStrictDescendant(path, of: frames[index].path) {
             frames[index].items = frames[index].items?.compactMap { entry in
                 let entryPath = entry.url.standardizedFileURL.path
-                if entryPath == path { return nil }
-                guard path.hasPrefix(entryPath + "/") else { return entry }
+                if entryPath == path {
+                    touched = true
+                    return nil
+                }
+                guard AnalyzeListingStore.isStrictDescendant(path, of: entryPath) else { return entry }
+                touched = true
                 return AnalyzeItem(
                     url: entry.url, name: entry.name, isDirectory: entry.isDirectory,
                     size: entry.size > removed.size ? entry.size - removed.size : 0,
                     isInaccessible: entry.isInaccessible)
             }
             // 它在这一层已经量完（或在某个量完的子项里）才算进了合计。
-            let rest = path.dropFirst(frames[index].path.count + 1)
+            let dropCount = frames[index].path == "/" ? 1 : frames[index].path.count + 1
+            let rest = path.dropFirst(dropCount)
             let child = String(rest.split(separator: "/").first ?? "")
             guard frames[index].doneNames.contains(child) else { continue }
+            touched = true
             frames[index].doneBytes = frames[index].doneBytes > removed.size ? frames[index].doneBytes - removed.size : 0
             if rest == child { frames[index].doneNames.removeAll { $0 == child } }
         }
-        scannedBytes = scannedBytes > removed.size ? scannedBytes - removed.size : 0
+        if touched {
+            scannedBytes = scannedBytes > removed.size ? scannedBytes - removed.size : 0
+        }
+        return touched
     }
 }

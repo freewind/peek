@@ -13,10 +13,12 @@ struct AnalyzeTreemapView: View {
     let onEnter: (AnalyzeItem) -> Void
     /// 双击"其他"方块:切到列表看全部。
     let onShowAll: () -> Void
-    /// 两种删除分别确认，直接删除不经过废纸篓。
+    /// 两种删除分别确认，直接删除不经过废纸篓；支持右键单独重扫某个目录方块。
     let onReveal: (AnalyzeItem) -> Void
+    let onRescan: (AnalyzeItem) -> Void
     let onTrash: (AnalyzeItem) -> Void
     let onDelete: (AnalyzeItem) -> Void
+    var canActOnVirtualItem: (AnalyzeItem) -> Bool = { _ in false }
 
     private let home = AnalyzeModel.homeURL
 
@@ -41,11 +43,16 @@ struct AnalyzeTreemapView: View {
             onDoubleTapOther: { _ in onShowAll() },
             hasMenu: { entry in
                 guard let item = item(for: entry) else { return false }
-                return item.url.isFileURL || !isScanning
+                return item.url.isFileURL || !isScanning || canActOnVirtualItem(item)
             },
             menu: { entry in
                 if let item = item(for: entry) {
-                    AnalyzeItemMenu(item: item, onReveal: onReveal, onTrash: onTrash, onDelete: onDelete)
+                    AnalyzeItemMenu(
+                        item: item,
+                        onReveal: onReveal,
+                        onRescan: onRescan,
+                        onTrash: onTrash,
+                        onDelete: onDelete)
                 }
             },
             bentoStyle: true)
@@ -93,11 +100,15 @@ struct AnalyzeTreemapView: View {
 struct AnalyzeItemMenu: View {
     let item: AnalyzeItem
     let onReveal: (AnalyzeItem) -> Void
+    let onRescan: (AnalyzeItem) -> Void
     let onTrash: (AnalyzeItem) -> Void
     let onDelete: (AnalyzeItem) -> Void
 
     var body: some View {
         Button("Reveal in Finder") { onReveal(item) }
+        if item.isDirectory && !item.isInaccessible {
+            Button("Rescan") { onRescan(item) }
+        }
         Divider()
         Button("Move to Trash", role: .destructive) { onTrash(item) }
         Button("Delete Permanently…", role: .destructive) { onDelete(item) }
